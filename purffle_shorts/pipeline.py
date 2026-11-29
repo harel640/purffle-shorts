@@ -784,6 +784,15 @@ class Studio:
             pick.subject = f"{topic} (source: {pick.subject})"
         log.info("Topic [%s]: %s", pick.source, pick.subject)
         try:
+            if (pick.source == "niche" and not pick.place and self.llm is not None and not s.offline
+                    and "wikimedia" in [x.lower() for x in s.visual_sources]):
+                # Name the ONE place first, from places not made in the last 90 days: a place that is used
+                # or held is rejected now, before any script is written (Nov 27-29: Hampi, Pulga).
+                placed = topics.niche_place(self.llm, s, self.history, pick.subject)
+                if placed is not None:
+                    pick.subject, pick.wiki_title, pick.place = placed.subject, placed.wiki_title, placed.place
+                    pick.country, pick.region, pick.lat, pick.lon = placed.country, placed.region, placed.lat, placed.lon
+                    log.info("Topic [niche]: %s", pick.subject)
             hit = safety.sensitive_region(pick.subject)   # fail fast before writing the script
             if hit:
                 raise SkipTopic(f"sensitive region ({hit}) — skipped by policy")
