@@ -328,6 +328,16 @@ def cmd_history(args, s: Settings) -> int:
     return 0
 
 
+def cmd_list_status(args, s: Settings) -> int:
+    """One line the launcher reads: how many places on the topic list the Maker can still use today."""
+    from . import topics
+    from .history import History
+    st = topics.list_status(s, History(s.data_path / "history.db"))
+    print(f"LIST usable={st['usable']} waiting={st['waiting']} used={st['used']} recent={st['recent']} "
+          f"total={st['total']} generated={st['generated'] or '-'}" + (f" why={st['why']}" if st["why"] else ""))
+    return 0
+
+
 def cmd_backfill_places(args, s: Settings) -> int:
     from .pipeline import Studio
     studio = Studio(s)
@@ -566,6 +576,10 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--limit", type=int, default=25)
     h.add_argument("--env-file")
     h.set_defaults(func=cmd_history)
+
+    ls = sub.add_parser("list-status", help="how many places on the topic list can still be used today")
+    ls.add_argument("--env-file")
+    ls.set_defaults(func=cmd_list_status)
 
     bp = sub.add_parser("backfill-places", help="fill resolved_place on old rows so the place de-dup covers them")
     bp.add_argument("--env-file")

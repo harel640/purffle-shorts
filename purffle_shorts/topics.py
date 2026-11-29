@@ -299,6 +299,141 @@ def list_subject(place: str, region: str = "", country: str = "") -> str:
     return ", ".join(p for p in parts if p)
 
 
+def _read_list(settings: Settings) -> tuple[dict | None, datetime | None, str]:
+    """(data, generated, "") for the configured topic list, or (None, None, why) when there is none to use:
+    not configured, missing, unreadable, or stale (older than TOPIC_LIST_MAX_AGE_DAYS)."""
+    if not settings.topic_list_file:
+        return None, None, "no topic list is configured"
+    p = Path(settings.topic_list_file)
+    if not p.exists():
+        return None, None, f"topic list {p} not found"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        generated = datetime.fromisoformat(str(data.get("generated") or "").replace("Z", "+00:00"))
+    except (OSError, ValueError, AttributeError) as e:
+        return None, None, f"topic list {p} is unreadable ({e})"
+    if generated.tzinfo is None:
+        generated = generated.replace(tzinfo=timezone.utc)
+    age = (datetime.now(timezone.utc) - generated).days
+    if age > settings.topic_list_max_age_days:
+        return None, None, f"topic list {p} is stale ({age} days old, max {settings.topic_list_max_age_days})"
+    return data, generated, ""
+
+
+def list_status(settings: Settings, history: History) -> dict:
+    """What is left on the topic list, without claiming anything: ``usable`` places are not used, not made in
+    the last PLACE_REUSE_DAYS days and not held by the country pacing rule; ``waiting`` ones are held by
+    pacing (they come back in a few days). ``why`` says why the list cannot be used at all (usable is 0).
+    The launcher asks this before a run and asks the Scout for a top-up when it is low."""
+    out = {"usable": 0, "waiting": 0, "used": 0, "recent": 0, "total": 0, "why": "", "generated": ""}
+    data, generated, why = _read_list(settings)
+    if data is None:
+        out["why"] = why
+        return out
+    out["generated"] = generated.isoformat(timespec="seconds")
+    stamp = generated.date().isoformat()
+    for e in data.get("places") or []:
+        if not isinstance(e, dict):
+            continue
+        place, country = (str(e.get(k) or "").strip() for k in ("place", "country"))
+        if not place:
+            continue
+        out["total"] += 1
+        lat, lon = e.get("lat"), e.get("lon")
+        if history.topic_used(f"list:{stamp}:{place}|{country}".lower()):
+            out["used"] += 1
+        elif history.place_recently_made(
+                wiki_page=str(e.get("wikipedia_title") or ""), lat=lat if isinstance(lat, (int, float)) else None,
+                lon=lon if isinstance(lon, (int, float)) else None, place=place, country=country):
+            out["recent"] += 1
+        elif history.country_quota_reason(country, settings.place_country_gap_days,
+                                          settings.place_country_week_max):
+            out["waiting"] += 1
+        else:
+            out["usable"] += 1
+    return out
+
+
+NICHE_PLACE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {"places": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "properties": {"place": {"type": "string"}, "region": {"type": "string"}, "country": {"type": "string"},
+                       "wikipedia_title": {"type": "string"}},
+        "required": ["place", "region", "country", "wikipedia_title"]}}},
+    "required": ["places"]}
+
+
+def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int = 8, rounds: int = 2) -> Topic | None:
+    """A niche topic on a place channel, resolved to ONE real place BEFORE the script is written (Nov 27-29: the
+    fallback kept landing on Hampi and Pulga, made within the last 90 days, and each run spent a script, a
+    claim check and a rewrite before the 90-day rule skipped it).
+
+    The LLM is given the places made in the last PLACE_REUSE_DAYS days and the countries held by pacing, and
+    names ``n`` candidates with their exact Wikipedia titles. Each is rejected, cheapest check first, when its
+    name matches a recent place, its article is missing, it is the same article or coordinates as a recent
+    video, or its country is held by the pacing rule; the first that passes becomes the topic (grounded in
+    exactly that article). Returns None when the LLM cannot be asked (the old way takes over); raises
+    SkipTopic when every candidate was already made or is held."""
+    from .history import PLACE_REUSE_DAYS, place_recently_used
+    from .media import SkipTopic
+
+    recent = [r for r in history.recent_places(PLACE_REUSE_DAYS) if r]
+    held = sorted({c for c in (r.rsplit(",", 1)[-1].strip() for r in recent) if c and history.country_quota_reason(
+        c, settings.place_country_gap_days, settings.place_country_week_max)})
+    avoid_names = list(recent)
+    rejected: list[str] = []
+    lang = settings.language.split("-")[0]
+    for _ in range(rounds):
+        user = (f"Name {n} DIFFERENT specific real places for short travel videos in this niche: {niche}. "
+                "Each must have its own English Wikipedia article (give its exact title), a dramatic human story "
+                "in its history, and many photos on Wikimedia Commons. Not a famous icon, a zoo, theme park, mall, "
+                "resort or hotel; nothing in Tibet or Xinjiang.\n"
+                + ("Do NOT name any of these - videos were made about them in the last "
+                   f"{PLACE_REUSE_DAYS} days: " + "; ".join(avoid_names[-120:]) + "\n" if avoid_names else "")
+                + ("Do NOT use these countries, they had enough videos this week: " + ", ".join(held) + "\n"
+                   if held else ""))
+        try:
+            data = llm.complete_json("You are a travel researcher for a YouTube Shorts channel. Reply with strict "
+                                     "JSON.", user, schema=NICHE_PLACE_SCHEMA,
+                                     max_tokens=1500, temperature=0.9)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Niche place proposal failed (%s); the topic is left to the script writer", e)
+            return None
+        cands = [c for c in ((data.get("places") if isinstance(data, dict) else None) or []) if isinstance(c, dict)]
+        for c in cands:
+            place, region, country, title = (str(c.get(k) or "").strip()
+                                             for k in ("place", "region", "country", "wikipedia_title"))
+            if not place or not title:
+                continue
+            label = f"{place}, {country}" if country else place
+            if place_recently_used(place, country, recent):
+                why = "its name matches a place made in the last 90 days"
+            elif country and country in held:
+                why = f"{country} is held by country pacing"
+            else:
+                page = article_page(title, lang, max_chars=200)
+                if not page:
+                    why = "no such Wikipedia article"
+                else:
+                    made = history.place_recently_made(wiki_page=page["title"], lat=page["lat"], lon=page["lon"],
+                                                       place=place, country=country)
+                    if made:
+                        why = f"already made in the last {PLACE_REUSE_DAYS} days ({made})"
+                    elif country and history.country_quota_reason(country, settings.place_country_gap_days,
+                                                                  settings.place_country_week_max):
+                        why = f"{country} is held by country pacing"
+                    else:
+                        log.info("Niche place: %s (%s)", label, page["title"])
+                        return Topic(list_subject(place, region, country), "niche", key="", wiki_title=page["title"],
+                                     place=place, country=country, region=region, lat=page["lat"], lon=page["lon"])
+            rejected.append(label)
+            avoid_names.append(label)
+            log.info("Niche place: %s rejected before the script - %s", label, why)
+    raise SkipTopic("every place proposed for the niche was already made in the last "
+                    f"{PLACE_REUSE_DAYS} days or is held by country pacing: " + "; ".join(rejected[:8]))
+
+
 def from_list(settings: Settings, history: History) -> Topic | None:
     """The next place from an external ranked list (TOPIC_LIST_FILE, e.g. written weekly by a scout tool):
     JSON {"generated": "<ISO date>", "places": [{"place", "region", "country"}, ...]} in rank order.
