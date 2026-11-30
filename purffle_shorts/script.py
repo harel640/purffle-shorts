@@ -668,7 +668,9 @@ def _resize_story(llm, script: Script, subject: str, lo_words: int, hi_words: in
 # surprising contrast about people - who survived, lost, risked or uncovered what - with no years and no
 # "PLACE: fact" label. Everything they take for granted is still checked against the article (factcheck).
 STAKES_RULE = (
-    "  It may be a QUESTION or a STATEMENT. Lead with the most concrete DRAMATIC EVENT in the background (a "
+    "  It must stand ALONE: never start with It, This, That, They, He, She, Also, However, And, But or Later, "
+    "and name the place or a person. "
+    "It may be a QUESTION or a STATEMENT. Lead with the most concrete DRAMATIC EVENT in the background (a "
     "disaster, war, siege, betrayal, rescue, disappearance, curse) or a specific NAMED PERSON, never a generic "
     "noun (\"a monarch\", \"a jungle castle\"); a statement is the event itself (\"A 7.2 magnitude earthquake "
     "struck Bohol\"). Never a heritage designation (UNESCO, World Heritage), \"still stands\" or a founding "
@@ -738,6 +740,91 @@ DESIGNATION_RE = re.compile(
     r"built (?:by|in|for)|construction (?:began|started)|began construction|its founding|the founding)\b", re.I)
 
 
+# Nov 30: the fallback title went out as "It also protected the sacred remains of Ngawang Namgyal" - a sentence cut
+# from the middle of the story. A title or on-screen hook is read on its own: it must not start with a pronoun or
+# a connector, and it must name the place or a person.
+_DETACHED_RE = re.compile(
+    r"^\W*(?:it|its|this|that|these|those|they|them|their|he|she|his|her|also|however|and|but|later|then|"
+    r"meanwhile|moreover|furthermore|thus|so)\b", re.I)
+_LEAD_CONNECTOR_RE = re.compile(r"^\W*(?:(?:also|however|and|but|later|then|meanwhile|moreover|furthermore|thus|so)"
+                                r"\b[\s,]*)+", re.I)
+_NOT_A_NAME = {"a", "an", "the", "why", "how", "what", "who", "whom", "whose", "when", "where", "which", "did", "do",
+               "does", "is", "was", "were", "are", "can", "could", "would", "will", "after", "before", "today",
+               "once", "every", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"}
+
+
+def detached_reason(text: str) -> str:
+    """Why ``text`` cannot stand alone as a title or hook - it starts with a pronoun or a connector - or ""."""
+    m = _DETACHED_RE.match(text or "")
+    return f"starts with {m.group(0).strip(' ,.-').lower()!r}, a fragment that needs the sentence before it" if m else ""
+
+
+def names_a_person(text: str) -> bool:
+    """True when ``text`` names a person: two capitalised words in a row ("Ngawang Namgyal", "King Rama"), a
+    capitalised word after the first ("... Kellie-Smith ..."), or a hyphenated surname. The first word of a
+    sentence-case headline is capitalised anyway and does not count; nor does a demonym ("Scottish")."""
+    words = re.findall(r"[A-Z][\w'’-]*", text or "")
+    toks = (text or "").split()
+    first = toks[0].strip("\"'“”‘’") if toks else ""
+    if re.search(r"\b[A-Z][a-z][\w'’-]*\s+(?:(?:de|van|von|bin|ibn|al-|of)\s+)?[A-Z][a-z][\w'’-]*", text or ""):
+        pair = re.findall(r"\b[A-Z][a-z][\w'’-]*\s+(?:(?:de|van|von|bin|ibn|al-|of)\s+)?[A-Z][a-z][\w'’-]*", text)
+        if any(p.split()[0].lower() not in _NOT_A_NAME for p in pair):
+            return True
+    for w in words:
+        if (w == first or w.lower() in _NOT_A_NAME or not re.fullmatch(r"[A-Z][a-z][\w'’-]*", w)
+                or re.search(r"(?:ish|ese|ian|ans?)$", w)):
+            continue
+        if re.fullmatch(r"[A-Z][a-z]+-[A-Z][a-z]+", w) or text.find(w) > 0:
+            return True
+    return False
+
+
+def names_reason(text: str, names) -> str:
+    """"" when ``text`` names the place (one of its distinctive words ``names``) or a person, else why not."""
+    if not names:
+        return ""
+    have = {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z'’-]+", text or "")}
+    if have & {n.lower() for n in names} or names_a_person(text):
+        return ""
+    return "names neither the place nor a person"
+
+
+def name_tokens(*phrases: str) -> frozenset[str]:
+    """The distinctive words of a place's names ("Punakha Dzong, Bhutan" -> punakha, dzong, bhutan)."""
+    skip = {"the", "and", "of", "de", "la", "le", "national", "park"}
+    return frozenset(w.lower() for p in phrases for w in re.findall(r"[A-Za-z][A-Za-z'’-]+", p or "")
+                     if len(w) > 3 and w.lower() not in skip)
+
+
+def standalone_rewrite(sentence: str, place: str) -> str:
+    """A narration sentence as a title that stands alone: leading connectors ("Also", "Later", "But") are dropped
+    and a leading "It" or "Its" becomes the place's name, so "It also protected the sacred remains of
+    Ngawang Namgyal" is "Punakha Dzong also protected the sacred remains of Ngawang Namgyal". "" when that
+    cannot be done without guessing who "he", "she", "they", "this" or "that" is. A sentence that then names neither the place nor
+    a person gets the place put on the end ("An earthquake destroyed the city" -> "... the city in Nisa")."""
+    s = _LEAD_CONNECTOR_RE.sub("", (sentence or "").strip()).strip()
+    if not s:
+        return ""
+    if re.match(r"^(this|that)\b", s, re.I):
+        return ""                                   # "this fortress", "that year": who or what, we cannot say
+    m = re.match(r"^it\b\s*", s, re.I)
+    if m:
+        if not place:
+            return ""
+        s = f"{place} {s[m.end():]}"
+    else:
+        m = re.match(r"^its\b\s*", s, re.I)
+        if m:
+            if not place:
+                return ""
+            s = f"{place}'s {s[m.end():]}"
+    if detached_reason(s):
+        return ""
+    if place and names_reason(s, name_tokens(place)):
+        s = f"{s.rstrip('.')} in {place}"
+    return s[:1].upper() + s[1:]
+
+
 def headline_score(text: str) -> float:
     """How strong a headline is, for ranking candidates: a concrete dramatic event (disaster, war, betrayal,
     rescue, disappearance) first, a specific named person second, human stakes third; generic subjects ("a
@@ -756,13 +843,19 @@ def headline_score(text: str) -> float:
     return score
 
 
-def vague_hook_reason(text: str, kind: str = "title") -> str:
+def vague_hook_reason(text: str, kind: str = "title", names=None) -> str:
     """Why a title, on-screen hook or spoken opening falls short of a curiosity headline, or "".
     ``kind``: "title" | "hook_text" | "opening" - years and the "PLACE: fact" label are banned from the title
-    and the hook; all three must ask a question or set up a contrast, with human stakes."""
+    and the hook; all three must ask a question or set up a contrast, with human stakes. A title or hook
+    must also stand alone: no pronoun or connector first ("It also protected ..."), and - when ``names`` (the
+    place's distinctive words) is given - it names the place or a person."""
     text = (text or "").strip()
     if not text:
         return ""
+    if kind in ("title", "hook_text"):
+        d = detached_reason(text) or names_reason(text, names)
+        if d:
+            return d
     m = _VAGUE_RE.search(text)
     if m:
         return f"vague word {m.group(0)!r}"

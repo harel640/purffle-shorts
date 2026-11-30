@@ -566,6 +566,8 @@ def _judge(item: dict, reply: dict | None, source_norm: str, source_digits: str,
 HEADLINE_CANDIDATES = 4          # titles and on-screen hooks written when the writer's own is not supported
 _HEADLINE_LISTS = {"title": "titles", "hook": "hooks", "opening": "openings"}
 _HEADLINE_RULES = (
+    "Each must STAND ALONE and name the place or a person: never start with It, This, That, They, He, She, "
+    "Also, However, And, But or Later. "
     "Each may be a QUESTION or a STATEMENT. Make it about the most concrete DRAMATIC EVENT the quotes tell (a "
     "disaster, war, siege, betrayal, rescue, disappearance, curse) or about a specific NAMED PERSON, with human "
     "stakes (what people survived, lost, risked or uncovered); a statement states the event itself, like \"A 7.2 "
@@ -600,6 +602,11 @@ def _headline_options(llm, script, quotes: list[str], which: list[str], title_le
 
 
 def _best_row(rows: list[dict], fit: int = 0) -> dict | None:
+    ranked = _ranked_rows(rows, fit)
+    return ranked[0] if ranked else None
+
+
+def _ranked_rows(rows: list[dict], fit: int = 0) -> list[dict]:
     """The supported narration sentence a safe headline is built on: the most DRAMATIC one (a disaster, war,
     betrayal, rescue or disappearance, or a named person - script.headline_score), never a heritage
     designation, "still stands", or a birth/founding/administrative fact, then the closest to its quote.
@@ -608,11 +615,9 @@ def _best_row(rows: list[dict], fit: int = 0) -> dict | None:
     ok = [r for r in rows if r["kind"] == "narration" and r["verdict"] == "supported" and r.get("quote")
           and not r["text"].rstrip().endswith("?")
           and not DESIGNATION_RE.search(r["text"]) and not _DRY_RE.search(r["text"])]   # never a designation
-    if not ok:
-        return None
     if fit:
         ok = [r for r in ok if len(_strip_years(r["text"]).rstrip(".")) <= fit] or ok
-    return max(ok, key=lambda r: (headline_score(r["text"]), r.get("overlap") or 0.0))
+    return sorted(ok, key=lambda r: (headline_score(r["text"]), r.get("overlap") or 0.0), reverse=True)
 
 
 def _strip_years(text: str) -> str:
@@ -634,7 +639,7 @@ def accepted(reports: list[dict]) -> dict[str, dict]:
             if r.get("verdict") in ("supported", "not_factual")}
 
 
-def verify_claims(llm, script, source_text: str, *, place_words: str = "",
+def verify_claims(llm, script, source_text: str, *, place_words: str = "", place_name: str = "",
                   kinds: tuple[str, ...] = ("title", "hook", "description", "narration"),
                   title_len: int = 60, strict: bool = True, known: dict[str, dict] | None = None):
     """Claim-level fact check against the source article. Returns ``(script, report)``; mutates the script.
@@ -754,7 +759,10 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "",
     which = [k for k in ("title", "hook") if any(r["verdict"] == "unsupported" for r in by_kind[k])]
     asked = which + (["opening"] if opening_bad and "narration" in kinds and first_scene is not None else [])
     if asked:
-        from .script import headline_score, vague_hook_reason
+        from .script import (DESIGNATION_RE, detached_reason, headline_score, name_tokens, names_reason,
+                             standalone_rewrite, vague_hook_reason)
+        place_label = (place_name or (script.topic or "").split(",")[0]).strip()
+        names = name_tokens(place_label, place_words)
         quotes = list(dict.fromkeys(r["quote"] for r in rows if r["verdict"] == "supported" and r["quote"]))
         role = {"title": "TITLE", "hook": "HOOK", "opening": "OPENING"}
         rule_kind = {"title": "title", "hook": "hook_text", "opening": "opening"}
@@ -784,11 +792,15 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "",
                 if k in chosen:
                     continue
                 good = [r for r in judged if r["part"] == k and r["verdict"] != "unsupported"]
-                meets = [r for r in good if not vague_hook_reason(r["text"], rule_kind[k])]
+                nm = names if k in ("title", "hook") else None
+                meets = [r for r in good if not vague_hook_reason(r["text"], rule_kind[k], nm)]
                 # the strongest supported candidate: a dramatic event or a named person over a generic noun
                 best = max(meets, key=lambda r: headline_score(r["text"])) if meets else None
-                if best is None and good:
-                    best = max(good, key=lambda r: headline_score(r["text"]))
+                if best is None:
+                    # one that misses the curiosity rule still goes out - but never one that cannot stand alone
+                    alone = [r for r in good if k == "opening" or not (detached_reason(r["text"])
+                                                                      or names_reason(r["text"], names))]
+                    best = max(alone, key=lambda r: headline_score(r["text"])) if alone else None
                 if best is not None:
                     chosen[k] = best
 
@@ -815,15 +827,29 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "",
                     raise
                 except Exception as e:  # noqa: BLE001
                     log.warning("Claim check: safe headline failed (%s)", redact(e))
-            last = _best_row(rows, fit=60)
-            if strict and "title" in which and "title" not in chosen and last is not None:
-                # last resort: the best-supported sentence itself - already checked, years taken out
-                text = _tidy(_strip_years(last["text"]).rstrip("."), 60)
-                text = text[:1].upper() + text[1:]
-                if text:
-                    chosen["title"] = {**last, "kind": "title", "role": "TITLE", "text": text}
-                    log.warning("Claim check: no supported headline question; the title is the best-supported "
-                                "sentence: %s", text)
+            if strict and "title" in which and "title" not in chosen:
+                # Last resort: the best-supported sentences REWRITTEN into titles that stand alone ("It also
+                # protected ..." -> "<Place> also protected ..."), years taken out - and each rewrite is
+                # claim-checked as a title before it is used (Nov 30: a bare mid-text sentence went out).
+                tried = []
+                limit = max(title_len, 60) + 10           # naming the place adds words; never cut a title mid-name
+                for row in _ranked_rows(rows)[:8]:
+                    text = standalone_rewrite(_strip_years(row["text"]).rstrip("."), place_label)
+                    if len(text) > limit:
+                        continue
+                    if (text and text not in tried and not DESIGNATION_RE.search(text)
+                            and not detached_reason(text) and not names_reason(text, names)):
+                        tried.append(text)
+                if tried:
+                    judged = judge([{"id": i, "kind": "title", "text": t, "role": "TITLE"}
+                                    for i, t in enumerate(tried)])
+                    log.info("Claim check: standalone rewrites of the best sentences - %d of %d supported",
+                             sum(r["verdict"] != "unsupported" for r in judged), len(judged))
+                    won = next((r for r in judged if r["verdict"] != "unsupported"), None)
+                    if won is not None:
+                        chosen["title"] = won
+                        log.warning("Claim check: no supported headline question; the title is the best-supported "
+                                    "sentence, rewritten to stand alone: %s", won["text"])
         if "hook" in which and "hook" not in chosen:
             if strict:
                 script.hook_text = ""                    # no on-screen hook rather than an unsupported one

@@ -54,16 +54,17 @@ def _opts(titles=(), hooks=()):
 
 
 def test_four_candidates_are_checked_together_and_the_first_supported_rule_passing_one_wins():
-    table = {**TABLE, "What destroyed the Parthian city": QUAKE, "Who guarded the royal treasury": GUARD,
+    table = {**TABLE, "What destroyed Nisa": QUAKE, "Who guarded the royal treasury": GUARD,
              "Soldiers guarded": GUARD, "earthquake destroyed": QUAKE, "Who guarded": GUARD}
     llm = FakeLLM(table, [_opts(
-        titles=["Did a flood bury Nisa?", "What destroyed the Parthian city?",
+        titles=["Did a flood bury Nisa?", "What destroyed Nisa, the Parthian city?",
                 "Who guarded the royal treasury?", "A tale of Nisa"],
-        hooks=["Flood or fire?", "An earthquake destroyed the city", "Who guarded the gold?", "Gone"])])
+        hooks=["Flood or fire?", "An earthquake destroyed Nisa", "Who guarded the gold?", "Gone"])])
     s, report = F.verify_claims(llm, _script(), SOURCE, place_words="Nisa")
-    assert s.title == "What destroyed the Parthian city?"           # candidate 2: the first supported one
+    # candidate 2 is the only supported one that names the place ("Who guarded the royal treasury?" does not)
+    assert s.title == "What destroyed Nisa, the Parthian city?"
     # a dramatic STATEMENT is a headline too, and the event outranks the question (week-3 analytics)
-    assert s.hook_text == "An earthquake destroyed the city"
+    assert s.hook_text == "An earthquake destroyed Nisa"
     assert len(llm.headline_prompts) == 1
     assert "4 DIFFERENT titles" in llm.headline_prompts[0] and "4 DIFFERENT on-screen hooks" in llm.headline_prompts[0]
     assert len(llm.batches[1]) == 8                                  # all 8 candidates judged in ONE batch
@@ -81,9 +82,9 @@ def test_a_writer_headline_that_is_supported_needs_no_candidates():
 def test_when_no_candidate_is_supported_a_safe_headline_is_built_on_the_best_sentence():
     table = {**TABLE, "What did soldiers guard": GUARD}
     llm = FakeLLM(table, [_opts(titles=["Did a flood bury Nisa?"] * 4, hooks=["Flood or fire?"] * 4),
-                          _opts(titles=["What did soldiers guard at Nisa?"], hooks=["What did soldiers guard?"])])
+                          _opts(titles=["What did soldiers guard at Nisa?"], hooks=["What did soldiers guard at Nisa?"])])
     s, _ = F.verify_claims(llm, _script(), SOURCE, place_words="Nisa")
-    assert s.title == "What did soldiers guard at Nisa?" and s.hook_text == "What did soldiers guard?"
+    assert s.title == "What did soldiers guard at Nisa?" and s.hook_text == "What did soldiers guard at Nisa?"
     assert len(llm.headline_prompts) == 2
     safe = llm.headline_prompts[1]
     assert "THIS ONE QUOTE" in safe and safe.split("QUOTES from the source:")[1].count("- ") == 1   # one quote
@@ -92,17 +93,19 @@ def test_when_no_candidate_is_supported_a_safe_headline_is_built_on_the_best_sen
 def test_if_even_the_safe_headline_fails_the_title_is_the_best_supported_sentence_and_no_skip():
     llm = FakeLLM(TABLE, [_opts(titles=["Did a flood bury Nisa?"]), _opts(titles=["Did fire bury Nisa?"])])
     s, report = F.verify_claims(llm, _script(), SOURCE, place_words="Nisa")
-    assert s.title == "An earthquake in the first decade BC destroyed the city"   # supported narration only
+    # the best supported sentence, rewritten to name the place (it named none) and checked again
+    assert s.title == "An earthquake in the first decade BC destroyed the city in Nisa"
     assert s.hook_text == ""                                          # no on-screen hook rather than an unsupported one
     assert len(s.scenes) == 2
 
 
 def test_the_last_resort_title_has_no_year():
-    table = {"earthquake in 1950 destroyed": "An earthquake in 1950 destroyed the city"}
+    table = {"earthquake destroyed the city": "An earthquake in 1950 destroyed the city",
+             "earthquake in 1950 destroyed": "An earthquake in 1950 destroyed the city"}
     s = Script(topic="Nisa", title="How did a market vanish?", hook_text="", description="", style="history",
                scenes=[Scene("An earthquake in 1950 destroyed the city.", "q")])
     out, _ = F.verify_claims(FakeLLM(table, []), s, "An earthquake in 1950 destroyed the city.", place_words="Nisa")
-    assert out.title == "An earthquake destroyed the city"
+    assert out.title == "An earthquake destroyed the city in Nisa"
 
 
 def test_unsupported_narration_still_skips_the_story():
