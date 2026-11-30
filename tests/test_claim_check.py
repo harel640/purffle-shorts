@@ -224,12 +224,12 @@ def test_an_item_the_checker_skipped_counts_as_unsupported():
 # ------------------------------------------------------------------ title, hook, description
 def test_an_unsupported_title_is_rewritten_from_the_quotes_and_checked_again():
     table = dict(BASE)
-    table["Houses built to move in a storm"] = ("supported", NOORT)
-    llm = Checker(table, headline={"titles": ["Houses built to move in a storm"], "hooks": [], "openings": []})
+    table["Kampong Ayer houses were built to move"] = ("supported", NOORT)
+    llm = Checker(table, headline={"titles": ["Kampong Ayer houses were built to move"], "hooks": [], "openings": []})
     sc = _script(["Kampong Ayer stands on stilts above the Brunei River.", TRUE_NOORT],
                  title="A storm swept a village away")
     out, report = factcheck.verify_claims(llm, sc, KAMPONG_AYER, place_words="Kampong Ayer", title_len=40)
-    assert out.title == "Houses built to move in a storm" and out.hook_text == "HOUSES THAT MOVE"
+    assert out.title == "Kampong Ayer houses were built to move" and out.hook_text == "HOUSES THAT MOVE"
     assert llm.rewrites == 1
     assert NOORT in llm.prompts[1] and "storm swept" in llm.prompts[1]          # rewritten from the quotes only
     assert any(r.get("rewritten") and r["kind"] == "title" and r["verdict"] == "supported" for r in report["items"])

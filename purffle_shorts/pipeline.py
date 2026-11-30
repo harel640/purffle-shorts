@@ -677,6 +677,7 @@ class Studio:
         try:
             script, report = factcheck.verify_claims(
                 self.llm, script, pick.source_full or pick.source_text, place_words=place_words,
+                place_name=pick.place or pick.wiki_title or (pick.subject or "").split(",")[0],
                 kinds=kinds or ("title", "hook", "description", "narration"), title_len=title_len,
                 strict=not explicit, known=known)
         except factcheck.FactCheckUnavailable as e:
