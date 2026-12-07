@@ -52,6 +52,9 @@ from .script import (
     review_script,
     translate_script,
     write_script,
+    detached_reason,
+    name_tokens,
+    names_reason,
 )
 from .timing import SceneTiming, caption_chunks, scene_timeline, split_shots, srt, tokenize
 from .topics import Topic, pick_topic
@@ -298,12 +301,36 @@ def place_title(text: str, place: str, fallback: str = "") -> str:
         return h[:1].upper() + h[1:]
 
     hook, alt = clean(text), clean(fallback)
-    if YEAR_RE.search(hook):
-        hook = alt if alt and not YEAR_RE.search(alt) else strip_years(hook)
-    if len(hook) > budget and alt and len(alt) <= budget and not YEAR_RE.search(alt):
-        hook = alt
-    hook = truncate_words(hook, budget) if budget >= 10 else ""
-    return f"{hook} #shorts" if hook else f"{place_label(place).title()} #shorts"
+    # Week 4: "Mosque survived centuries? #shorts" and "Mosque's minaret after pilgrimage #shorts" went out with no
+    # place name. The claim-checked title had a year in it ("10th-century", "17th-Century"), and this function then
+    # swapped in the short on-screen hook - which names nothing - or cut the title to fit. The headline is now
+    # chosen from ordered candidates, and the first that stands alone AND names the place (or a person) wins;
+    # if none does, the best one gets the place put on the end.
+    stripped = strip_years(hook) if YEAR_RE.search(hook) else hook
+    candidates = [c for c in dict.fromkeys([stripped, hook if not YEAR_RE.search(hook) else "", alt]) if c]
+    candidates = [c for c in candidates if not YEAR_RE.search(c)] or [stripped]
+    names = name_tokens(place)
+    name = re.split(r"[,(]", place or "")[0].strip()
+
+    def fits(c: str) -> str:
+        return c if len(c) <= budget else ""
+
+    for c in candidates:
+        c = fits(c)
+        if c and not detached_reason(c) and not names_reason(c, names):
+            return f"{c} #shorts"
+    base = next((c for c in candidates if not detached_reason(c) and len(c) <= budget),
+                next((c for c in candidates if not detached_reason(c)), candidates[0]))
+    if name and names_reason(base, names):
+        whole = next((c for c in candidates if not detached_reason(c) and len(c) + 3 + len(name) <= budget), "")
+        if whole:                                                    # a headline that fits whole beside the place
+            return f"{whole} | {name} #shorts"
+        # nothing fits beside the name: a headline that fits on its own is never cut up to make room for it ...
+        room = budget - len(" | ") - len(name)
+        if len(base) > budget and room >= 12:                        # ... but one that must be cut anyway keeps the place
+            return f"{truncate_words(base, room)} | {name} #shorts"
+    base = truncate_words(base, budget) if budget >= 10 else ""
+    return f"{base} #shorts" if base else f"{place_label(place).title()} #shorts"
 
 
 def strip_years(text: str) -> str:

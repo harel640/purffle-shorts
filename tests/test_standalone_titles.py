@@ -31,13 +31,13 @@ def test_a_pronoun_or_connector_start_is_rejected(start):
 
 
 @pytest.mark.parametrize("text", ["Why did Punakha Dzong burn?", "Ngawang Namgyal built a fortress in the clouds",
-                                  "How did a monk outwit an army at Punakha?", "Dzong on fire"])
+                                  "How did a monk outwit an army at Punakha?"])
 def test_a_headline_that_names_the_place_or_a_person_stands_alone(text):
     assert detached_reason(text) == "" and names_reason(text, NAMES) == ""
 
 
 @pytest.mark.parametrize("text", ["Who guarded the gold?", "How did a monk outwit an army?",
-                                  "A fortress that was built in a year"])
+                                  "A fortress that was built in a year", "Dzong on fire"])    # "Dzong" is generic
 def test_a_headline_that_names_nobody_is_rejected(text):
     assert "neither the place nor a person" in vague_hook_reason(text, "title", NAMES)
     assert "neither the place nor a person" in vague_hook_reason(text, "hook_text", NAMES)
@@ -126,7 +126,7 @@ def test_a_rewrite_the_checker_does_not_support_is_not_used():
     s = Script(topic="Punakha Dzong", title="Why?", hook_text="", description="", style="history",
                scenes=[Scene("A fire burned the dzong.", "q")])
     out, _ = F.verify_claims(FakeLLM(table), s, SOURCE, place_words="Punakha Dzong", place_name="Punakha Dzong")
-    assert out.title == "A fire burned the dzong"                       # the supported sentence that names the place
+    assert out.title == "A fire burned the dzong in Punakha Dzong"      # the supported sentence, naming the place
 
 
 def test_a_candidate_that_cannot_stand_alone_is_never_used():

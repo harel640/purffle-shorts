@@ -566,8 +566,9 @@ def _judge(item: dict, reply: dict | None, source_norm: str, source_digits: str,
 HEADLINE_CANDIDATES = 4          # titles and on-screen hooks written when the writer's own is not supported
 _HEADLINE_LISTS = {"title": "titles", "hook": "hooks", "opening": "openings"}
 _HEADLINE_RULES = (
-    "Each must STAND ALONE and name the place or a person: never start with It, This, That, They, He, She, "
-    "Also, However, And, But or Later. "
+    "Each must STAND ALONE and name the PLACE (its own name, not just \"the mosque\") or a person: never start "
+    "with It, This, That, They, He, She, Also, However, And, But or Later. LEAD with the place or the event, "
+    "never with an obscure person's name (\"Mandu falls to a spy's betrayal\", not \"King X meets Y\"). "
     "Each may be a QUESTION or a STATEMENT. Make it about the most concrete DRAMATIC EVENT the quotes tell (a "
     "disaster, war, siege, betrayal, rescue, disappearance, curse) or about a specific NAMED PERSON, with human "
     "stakes (what people survived, lost, risked or uncovered); a statement states the event itself, like \"A 7.2 "
@@ -795,12 +796,12 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "", place
                 nm = names if k in ("title", "hook") else None
                 meets = [r for r in good if not vague_hook_reason(r["text"], rule_kind[k], nm)]
                 # the strongest supported candidate: a dramatic event or a named person over a generic noun
-                best = max(meets, key=lambda r: headline_score(r["text"])) if meets else None
+                best = max(meets, key=lambda r: headline_score(r["text"], nm)) if meets else None
                 if best is None:
                     # one that misses the curiosity rule still goes out - but never one that cannot stand alone
                     alone = [r for r in good if k == "opening" or not (detached_reason(r["text"])
                                                                       or names_reason(r["text"], names))]
-                    best = max(alone, key=lambda r: headline_score(r["text"])) if alone else None
+                    best = max(alone, key=lambda r: headline_score(r["text"], nm)) if alone else None
                 if best is not None:
                     chosen[k] = best
 

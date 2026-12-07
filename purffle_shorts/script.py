@@ -252,6 +252,13 @@ STORY_SHAPE_RULE = (
     "story). Tell ONE event: name at most TWO years in the whole narration and never a list of years (not "
     "\"earthquakes in 1645, 1699, 1754 and 1796\" but \"earthquake after earthquake\").\n"
     "- At least 6 scenes of one or two short sentences each.\n")
+# Week 4 (retention 60%, average view 0:23 down from 0:28): viewers left in the middle. A second hook near the 20th
+# second, and never a run of background facts.
+MIDDLE_RULE = (
+    "- KEEP THE MIDDLE MOVING: about 20 seconds in (roughly words 40-60 of the narration) put a SECOND HOOK - "
+    "a turn (\"But then ...\", \"Until ...\") or an open question (\"So why did ...?\") that makes the viewer "
+    "stay for the answer. Never more than TWO sentences of background facts in a row: after two, an event "
+    "happens, something changes, or a question is asked.\n")
 # Week 2: the spoken opening, like the title, is a curiosity question or a contrast (see STAKES_RULE).
 HOOK_LINE_RULE = (
     "- Scene 1 narration opens with a CURIOSITY QUESTION or a SURPRISING CONTRAST in one line (8-14 words, no "
@@ -272,14 +279,14 @@ def encyclopedia_phrases(text: str) -> list[str]:
 def _format_rules(style: str) -> str:
     if style == "history":
         return ("- speaker is always \"A\": one calm, cinematic narrator.\n"
-                + HOOK_LINE_RULE + STORY_SHAPE_RULE)
+                + HOOK_LINE_RULE + STORY_SHAPE_RULE + MIDDLE_RULE)
     if style == "place":
         return ("- speaker is always \"A\": one calm, cinematic narrator.\n"
                 + HOOK_LINE_RULE +
                 "- Reveal what makes THIS place special TODAY: its setting and landscape, how it looks and "
                 "feels, the life and culture around it, and any local legend (say \"legend says\"). Do NOT "
                 "narrate dated historical events, rulers, battles, dynasties or founding dates — describe the "
-                "place a visitor sees now.\n")
+                "place a visitor sees now.\n" + MIDDLE_RULE)
     if style == "dialogue":
         return ("- Each scene is ONE line spoken by ONE person. Alternate speakers: A, B, A, B...\n"
                 "- cast: two short first names, [name of A, name of B]. Nobody says their own name.\n")
@@ -669,7 +676,8 @@ def _resize_story(llm, script: Script, subject: str, lo_words: int, hi_words: in
 # "PLACE: fact" label. Everything they take for granted is still checked against the article (factcheck).
 STAKES_RULE = (
     "  It must stand ALONE: never start with It, This, That, They, He, She, Also, However, And, But or Later, "
-    "and name the place or a person. "
+    "and name the PLACE (its own name, not just \"the mosque\") or a person; LEAD with the place or the event, "
+    "never with an obscure person's name (\"Mandu falls to a spy's betrayal\", not \"King X meets Y\"). "
     "It may be a QUESTION or a STATEMENT. Lead with the most concrete DRAMATIC EVENT in the background (a "
     "disaster, war, siege, betrayal, rescue, disappearance, curse) or a specific NAMED PERSON, never a generic "
     "noun (\"a monarch\", \"a jungle castle\"); a statement is the event itself (\"A 7.2 magnitude earthquake "
@@ -763,6 +771,8 @@ def names_a_person(text: str) -> bool:
     """True when ``text`` names a person: two capitalised words in a row ("Ngawang Namgyal", "King Rama"), a
     capitalised word after the first ("... Kellie-Smith ..."), or a hyphenated surname. The first word of a
     sentence-case headline is capitalised anyway and does not count; nor does a demonym ("Scottish")."""
+    if _title_case(text):
+        return False                      # Title Case capitalises everything: it names no one
     words = re.findall(r"[A-Z][\w'’-]*", text or "")
     toks = (text or "").split()
     first = toks[0].strip("\"'“”‘’") if toks else ""
@@ -789,11 +799,54 @@ def names_reason(text: str, names) -> str:
     return "names neither the place nor a person"
 
 
+GENERIC_PLACE_WORDS = {
+    "mosque", "masjid", "fort", "fortress", "temple", "castle", "palace", "tower", "church", "cathedral", "monastery",
+    "gompa", "dzong", "stupa", "shrine", "pagoda", "citadel", "cave", "caves", "park", "island", "islands", "valley",
+    "town", "city", "village", "ruins", "wall", "walls", "gate", "bridge", "lake", "river", "mountain", "mountains",
+    "beach", "bay", "old", "new", "great", "ancient", "historic", "heritage", "national", "royal", "sacred", "holy",
+    "ancient", "complex", "site", "area", "district", "province", "region", "kingdom", "empire", "dynasty", "hill",
+    "hills", "fortified", "archaeological", "cultural", "landscape", "monument", "monuments", "museum", "market"}
+
+
+def _title_case(text: str) -> bool:
+    """True for a Title Case headline ("Coral Minaret Stands Beside Cemetery"), where capitals say nothing about
+    names: most of its longer words are capitalised."""
+    content = [w for w in re.findall(r"[A-Za-z][\w'’-]*", text or "") if len(w) > 3]
+    return len(content) >= 4 and sum(w[0].isupper() for w in content) / len(content) >= 0.6
+
+
+_HONORIFIC_START_RE = re.compile(
+    r"^\W*(?:King|Queen|Emperor|Empress|Sultan|Rajah|Raja|Maharaja|Prince|Princess|General|Admiral|Captain|Sir|"
+    r"Lord|Lady|Saint|St\.?|Dr\.?|Khan|Shah|Tsar)\s+([A-Z][\w'’-]+)")
+
+
+def starts_with_person(text: str, names=None) -> bool:
+    """True when a title opens with a person's name ("King Devanampiyatissa Meets Mahinda", "Ngawang Namgyal
+    built ...", "Kellie-Smith died ...") - the viewer has never heard of them. A word of the place's own name
+    (``names``) is not a person: "Punakha Dzong also protected ..." leads with the place."""
+    have = {n.lower() for n in (names or ())}
+    m = _HONORIFIC_START_RE.match(text or "")
+    if m:
+        return m.group(1).lower() not in have
+    if _title_case(text):
+        return False
+    m = re.match(r"^\W*([A-Z][a-z][\w'’-]*)(?:\s+(?:(?:de|van|von|bin|ibn|of)\s+)?([A-Z][a-z][\w'’-]*))?", text or "")
+    if not m:
+        return False
+    first, second = m.group(1), m.group(2)
+    if first.lower() in _NOT_A_NAME or first.lower() in have or re.search(r"(?:ish|ese|ian|ans?)$", first):
+        return False
+    if re.match(r"^\W*[A-Z][a-z]+-[A-Z][a-z]+", text or ""):
+        return True                                                      # a hyphenated surname: "Kellie-Smith"
+    return bool(second) and second.lower() not in have and second.lower() not in _NOT_A_NAME
+
+
 def name_tokens(*phrases: str) -> frozenset[str]:
     """The distinctive words of a place's names ("Punakha Dzong, Bhutan" -> punakha, dzong, bhutan)."""
-    skip = {"the", "and", "of", "de", "la", "le", "national", "park"}
-    return frozenset(w.lower() for p in phrases for w in re.findall(r"[A-Za-z][A-Za-z'’-]+", p or "")
-                     if len(w) > 3 and w.lower() not in skip)
+    words = {w.lower() for p in phrases for w in re.findall(r"[A-Za-z][A-Za-z'’-]+", p or "") if len(w) > 3}
+    # A generic word is not a name: "Mosque survived centuries?" does not name the Old Friday Mosque (week 4).
+    distinctive = words - GENERIC_PLACE_WORDS - {"national", "park"}
+    return frozenset(distinctive or words)
 
 
 def standalone_rewrite(sentence: str, place: str) -> str:
@@ -825,19 +878,24 @@ def standalone_rewrite(sentence: str, place: str) -> str:
     return s[:1].upper() + s[1:]
 
 
-def headline_score(text: str) -> float:
+def headline_score(text: str, names=None) -> float:
     """How strong a headline is, for ranking candidates: a concrete dramatic event (disaster, war, betrayal,
-    rescue, disappearance) first, a specific named person second, human stakes third; generic subjects ("a
-    monarch", "a jungle castle") and dry or designation facts count against it."""
+    rescue, disappearance) first, a named person only when paired with such an event, human stakes third;
+    generic subjects ("a monarch", "a jungle castle") and dry or designation facts count against it. With
+    ``names`` (the place's distinctive words), a title that OPENS with an obscure person's name loses points:
+    lead with the place or the event ("Mandu falls to a spy's betrayal", not "King X Meets Y")."""
     text = (text or "").strip()
-    score = 3.0 * min(2, len(_EVENT_RE.findall(text)))
-    if _NAMED_PERSON_RE.search(text):
-        score += 2.5
+    events = len(_EVENT_RE.findall(text))
+    score = 3.0 * min(2, events)
+    if events and _NAMED_PERSON_RE.search(text):
+        score += 2.5                       # a named person counts only paired with a dramatic event (week 4)
     score += 0.5 * min(3, len(_STAKES_RE.findall(text)))
     if re.search(r"\d", text):
         score += 0.5                                        # a concrete figure ("7.2 magnitude", "70 craftsmen")
     if _GENERIC_SUBJECT_RE.search(text):
         score -= 1.5
+    if names and starts_with_person(text, names):
+        score -= 4.0
     if _DRY_RE.search(text) or DESIGNATION_RE.search(text):
         score -= 6.0
     return score
@@ -856,6 +914,8 @@ def vague_hook_reason(text: str, kind: str = "title", names=None) -> str:
         d = detached_reason(text) or names_reason(text, names)
         if d:
             return d
+    if kind == "title" and names and starts_with_person(text, names):
+        return "opens with a person's name; lead with the place or the event"
     m = _VAGUE_RE.search(text)
     if m:
         return f"vague word {m.group(0)!r}"
@@ -1192,6 +1252,41 @@ FACTUAL_STYLES = {"facts", "listicle", "myth", "news", "explainer", "quiz"}
 CALM_STYLES = STORY_STYLES         # a reflective payoff, not a "like and subscribe" call to action
 
 
+_TURN_RE = re.compile(
+    r"\b(but|yet|until|then|suddenly|however|instead|except|so why|what if|why|how|who|what|whose|nobody|no one|"
+    r"never|still|only|even|before|after|when)\b|\?", re.I)
+
+
+def mid_story_problems(script: Script) -> list[str]:
+    """Week 4: where a story loses viewers. (1) no second hook - a turn or a question - in the sentences spoken
+    around the 20th second; (2) three or more sentences of plain background in a row, ones with no event, no
+    stakes, no turn and no question. Empty for a story that keeps moving."""
+    if script.style not in STORY_STYLES:
+        return []
+    sents = [s for sc in script.scenes for s in re.split(r"(?<=[.!?])\s+", sc.narration.strip()) if s.strip()]
+    out: list[str] = []
+    seen, window = 0.0, []
+    for s in sents:
+        start = seen / STORY_VOICE_WPS
+        seen += word_count(s, script.language)
+        if 15.0 <= start <= 27.0 or (start < 15.0 <= seen / STORY_VOICE_WPS):
+            window.append(s)
+    if sents and seen / STORY_VOICE_WPS > 30 and not any(_TURN_RE.search(s) for s in window):
+        out.append("No second hook near the 20th second: a turn (\"But then ...\") or an open question is "
+                   "needed there to hold viewers.")
+    run = 0
+    for s in sents:
+        if _EVENT_RE.search(s) or _STAKES_RE.search(s) or _TURN_RE.search(s):
+            run = 0
+            continue
+        run += 1
+        if run == 3:
+            out.append("Three sentences of background in a row (\"" + s.strip()[:50] + "...\"): after two, "
+                       "something must happen or a question be asked.")
+            break
+    return out
+
+
 def lint_script(script: Script, settings: Settings) -> list[str]:
     """Deterministic checks a retention editor would make, so the review never misses the obvious ones."""
     out: list[str] = []
@@ -1215,6 +1310,8 @@ def lint_script(script: Script, settings: Settings) -> list[str]:
             out.append(f"About {n} words (~{secs:.0f}s); trim it to the {lo}-{hi}s range.")
     elif target and abs(n - target) > 0.25 * target:
         out.append(f"About {n} words for a {settings.target_seconds}-second video (~{target} words fit).")
+    if english:
+        out += mid_story_problems(script)                     # week 4: a second hook near 20 s, no long background run
     ending = " ".join(sc.narration for sc in script.scenes[-2:])
     if english and script.scenes and script.style not in CALM_STYLES and not (_CTA.search(ending) or "?" in ending):
         out.append("The ending has no call to action (comment, follow or a question).")
