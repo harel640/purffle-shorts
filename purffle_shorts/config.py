@@ -166,6 +166,10 @@ class Settings:
     # check. Keep a reserve for vision (≈2 videos) so AI image-gen can't starve it; gen falls back to real photos.
     cloudflare_daily_neurons: int = 10000
     cloudflare_vision_reserve: int = 3500
+    # Cloudflare Workers AI as the LAST text-LLM backup (after Gemini and Groq): same account and token as the
+    # vision check, no billing, spends from the same 10,000 neurons a day. Off with CLOUDFLARE_TEXT_FALLBACK=false.
+    cloudflare_text_fallback: bool = True
+    cloudflare_text_model: str = ""   # override the model (default: llm.CF_TEXT_MODEL)
     prefer_4k: bool = False
     background_video: str = ""        # a video file or folder (gameplay, satisfying clips) played under stories
     background_layout: str = "full"   # full = the background is the picture; split = footage on top, it below
@@ -364,6 +368,8 @@ class Settings:
             cloudflare_vision_model=_env("CLOUDFLARE_VISION_MODEL"),
             cloudflare_daily_neurons=_int("CLOUDFLARE_DAILY_NEURONS", d.cloudflare_daily_neurons),
             cloudflare_vision_reserve=_int("CLOUDFLARE_VISION_RESERVE", d.cloudflare_vision_reserve),
+            cloudflare_text_fallback=_bool(_env("CLOUDFLARE_TEXT_FALLBACK", "true")),
+            cloudflare_text_model=_env("CLOUDFLARE_TEXT_MODEL"),
             prefer_4k=_bool(_env("PREFER_4K", "false")),
             background_video=_env("BACKGROUND_VIDEO"),
             background_layout=_env("BACKGROUND_LAYOUT", d.background_layout).lower(),

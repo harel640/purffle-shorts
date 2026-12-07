@@ -991,6 +991,9 @@ class Studio:
         finally:
             if self._budget is not None:
                 log.info(self._budget.summary())
+            if getattr(self, "_llm", None) is not None and hasattr(self._llm, "usage_summary"):
+                log.info(self._llm.usage_summary())
+                self._llm.finish_run()
 
     def _new_budget(self) -> NeuronBudget | None:
         """This run's Cloudflare neuron budget (images and vision), shared with the LLM's vision check."""
