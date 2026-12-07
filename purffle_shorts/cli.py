@@ -338,6 +338,21 @@ def cmd_list_status(args, s: Settings) -> int:
     return 0
 
 
+def cmd_llm_budget(args, s: Settings) -> int:
+    """One line the launcher reads: Groq's tokens left in its 24-hour window, what a Maker run and a Scout top-up
+    need, and whether the top-up may go ahead (the Maker run has priority). No network call."""
+    from . import usage
+    ledger = usage.UsageLedger(usage.usage_path(s.data_path), "maker")
+    topup = int(os.getenv("MAKER_TOPUP_TOKENS", usage.DEFAULT_TOPUP_TOKENS))
+    run_env = os.getenv("MAKER_RUN_TOKENS")
+    need = int(run_env) if run_env else ledger.run_need()
+    ok, why = usage.topup_guard(ledger, run_need=need, topup_need=topup)
+    rem = ledger.remaining("groq")
+    print(f"BUDGET groq_remaining={'-' if rem is None else rem} groq_used={ledger.used('groq')} "
+          f"run_need={need} topup_need={topup} topup={'ok' if ok else 'skip'} why={why}")
+    return 0
+
+
 def cmd_backfill_places(args, s: Settings) -> int:
     from .pipeline import Studio
     studio = Studio(s)
@@ -580,6 +595,10 @@ def build_parser() -> argparse.ArgumentParser:
     ls = sub.add_parser("list-status", help="how many places on the topic list can still be used today")
     ls.add_argument("--env-file")
     ls.set_defaults(func=cmd_list_status)
+
+    lb = sub.add_parser("llm-budget", help="Groq tokens left today; may a Scout top-up run before the Maker?")
+    lb.add_argument("--env-file")
+    lb.set_defaults(func=cmd_llm_budget)
 
     bp = sub.add_parser("backfill-places", help="fill resolved_place on old rows so the place de-dup covers them")
     bp.add_argument("--env-file")

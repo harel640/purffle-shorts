@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import Settings
+from .usage import UsageLedger, usage_path
 from .utils import PermanentError, check_cancel, http, raise_for_status, redact, with_retries
 
 log = logging.getLogger("purffle")
@@ -81,7 +82,9 @@ class LLMError(RuntimeError):
 # Vision has circuits of its own (Nov 22: a Gemini TEXT timeout opened the "gemini" circuit and that also
 # switched Gemini VISION off for the run, while Cloudflare's allocation was used up - no backend was left).
 GEMINI_VISION, CF_VISION = "gemini-vision", "cloudflare-vision"
-CIRCUIT_PROVIDERS = {"gemini", GEMINI_VISION, CF_VISION}
+# "cloudflare" is the Cloudflare TEXT backup: its own circuit, apart from "cloudflare-vision" (Dec 7: a provider's
+# outage in one use must not switch off another).
+CIRCUIT_PROVIDERS = {"gemini", GEMINI_VISION, CF_VISION, "cloudflare"}
 CIRCUIT_AFTER = 2
 GEMINI_TIMEOUT = float(os.getenv("GEMINI_TIMEOUT", "30"))     # per call, seconds (was 180)
 _TRANSIENT_RE = re.compile(r"(?i)(http (429|5\d\d)|timed out|timeout|connection (aborted|reset|error)|"
@@ -111,6 +114,18 @@ CF_NEURONS_PER_OUTPUT_TOKEN = 50488 / 1e6
 CF_VISION_MAX_SIDE = 640
 CF_PROMPT_TOKENS = 250                # the question and the chat template, for the estimate before a call
 _CF_EXHAUSTED_RE = re.compile(r"(?i)daily free allocation|\b4006\b|neurons, please upgrade")
+# Cloudflare Workers AI as a text LLM (OpenAI-compatible endpoint, same account and token as the vision check).
+# gpt-oss-120b is the model the prompts are tuned on (Groq runs the same one); free tier, Apache-2.0 weights.
+# Price per million tokens in neurons (developers.cloudflare.com/workers-ai/platform/pricing, Dec 2026):
+CF_TEXT_MODEL = "@cf/openai/gpt-oss-120b"
+CF_TEXT_RATES = {                       # model: (neurons per M input tokens, neurons per M output tokens)
+    "@cf/openai/gpt-oss-120b": (31818, 68182),
+    "@cf/openai/gpt-oss-20b": (18182, 27273),
+    "@cf/qwen/qwen3-30b-a3b-fp8": (4625, 30475),
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast": (26668, 204805),
+}
+CF_TEXT_RATE_UNKNOWN = (40000, 205000)  # a model not listed: assume the dearest tier, so the budget errs safe
+CF_TEXT_REPLY_CAP = 6000                # tokens assumed for the reply when estimating before a call
 
 
 def cf_vision_neurons(jpeg: bytes, body: dict | None = None) -> float:
@@ -195,6 +210,10 @@ PRESETS: dict[str, Preset] = {p.name: p for p in [
            ("GEMINI_API_KEY", "GOOGLE_API_KEY"), "gemini-2.5-flash", schema_mode=True),
     Preset("groq", "Groq (Llama, fast)", "https://api.groq.com/openai/v1", ("GROQ_API_KEY",),
            "llama-3.3-70b-versatile"),
+    # Not in AUTO_ORDER: it is never the primary, only the last backup (see LLM.__init__). {account} is filled in.
+    Preset("cloudflare", "Cloudflare Workers AI (free tier)",
+           "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1", ("CLOUDFLARE_API_TOKEN",),
+           CF_TEXT_MODEL),
     Preset("openrouter", "OpenRouter (hundreds of models)", "https://openrouter.ai/api/v1",
            ("OPENROUTER_API_KEY",), "openai/gpt-4o-mini", schema_mode=True),
     Preset("deepseek", "DeepSeek", "https://api.deepseek.com/v1", ("DEEPSEEK_API_KEY",), "deepseek-chat"),
@@ -303,6 +322,7 @@ def extract_json(text: str) -> dict[str, Any]:
 class Provider:
     name: str = ""
     model: str = ""
+    last_usage: tuple[int, int] = (0, 0)      # (prompt, completion) tokens the provider reported for the last call
 
     def complete(self, system: str, user: str, *, schema: dict | None = None,
                  temperature: float = 0.9, max_tokens: int = 4000) -> str:
@@ -314,6 +334,18 @@ class Provider:
 
     def __str__(self) -> str:
         return f"{self.name}:{self.model}"
+
+
+def _usage_of(data: dict, system: str, user: str, content: str | None) -> tuple[int, int]:
+    """(prompt, completion) tokens from an OpenAI-style ``usage`` block; about 4 characters a token when absent."""
+    u = data.get("usage") if isinstance(data, dict) else None
+    try:
+        p, c = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+        if p or c:
+            return p, c
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return (len(system) + len(user)) // 4, len(content or "") // 4
 
 
 class OpenAICompatible(Provider):
@@ -385,6 +417,7 @@ class OpenAICompatible(Provider):
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
             raise LLMError(f"{self}: unexpected response {str(data)[:200]}") from e
+        self.last_usage = _usage_of(data, system, user, content)
         if not content:
             raise LLMError(f"{self}: empty reply (finish_reason={data['choices'][0].get('finish_reason')})")
         return content
@@ -434,6 +467,10 @@ class AnthropicProvider(Provider):
             raise PermanentError(f"{self}: request declined by the model")
         if resp.stop_reason == "max_tokens":
             raise LLMError(f"{self}: the reply was cut off at the token limit")
+        try:
+            self.last_usage = (int(resp.usage.input_tokens or 0), int(resp.usage.output_tokens or 0))
+        except (AttributeError, TypeError, ValueError):
+            self.last_usage = (len(system) + len(user)) // 4, 0
         text = "".join(b.text for b in resp.content if b.type == "text")
         if not text.strip():
             raise LLMError(f"{self}: empty reply (stop_reason={resp.stop_reason})")
@@ -491,6 +528,12 @@ def build_provider(name: str, settings: Settings, model: str = "") -> Provider:
             # No model chosen and the default is not pulled: use one that is, instead of failing every video.
             log.info("Ollama has no '%s'; using installed model '%s' (set LLM_MODEL to choose)", model, installed[0])
             model = installed[0]
+    elif name == "cloudflare":
+        if not settings.cloudflare_account_id:
+            raise LLMConfigError("Cloudflare text backup: set CLOUDFLARE_ACCOUNT_ID in .env")
+        base_url = base_url.format(account=settings.cloudflare_account_id)
+        model = chosen or settings.cloudflare_text_model.strip() or CF_TEXT_MODEL
+        key = key or settings.cloudflare_api_token
     if settings.llm_base_url and name == settings.llm_provider:
         base_url = settings.llm_base_url
     if not key and not preset.local and name != "custom":
@@ -521,6 +564,13 @@ class LLM:
             log.info("Groq backup enabled (GROQ_API_KEY set)")
         elif "groq" not in names:
             log.debug("No Groq backup; set GROQ_API_KEY to add an automatic fallback")
+        # Last backup, free and keyless beyond the account the vision check already uses (Dec 7: Gemini down and
+        # Groq's 200k tokens a day used up left nothing to write a script with).
+        if ("cloudflare" not in names and settings.cloudflare_text_fallback
+                and settings.cloudflare_account_id and settings.cloudflare_api_token):
+            names.append("cloudflare")
+            log.info("Cloudflare text backup enabled (CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN set)")
+        self.ledger = UsageLedger(usage_path(settings.data_path), "maker")
         self.providers: list[Provider] = []
         for n in names:
             if n not in PRESETS:
@@ -567,13 +617,16 @@ class LLM:
             def _call(p=p, fit=fit, small_effort=small_effort, takes_effort=takes_effort):
                 t0 = time.time()
                 extra = {"effort": small_effort} if small_effort and takes_effort else {}
+                if p.name == "cloudflare":
+                    self._cf_text_guard(p, system, user, fit)
                 try:
                     text = p.complete(system, user, schema=schema if schema is not None else {},
                                       max_tokens=fit, temperature=temp, **extra)
                 except Exception as e:
-                    self.note_failure(p.name, e)
+                    self._note_call_failed(p, e)
                     raise
                 self.note_success(p.name)
+                self._note_tokens(p)
                 log.info("LLM %s answered in %.1fs", p, time.time() - t0)
                 return extract_json(text)
             try:
@@ -616,6 +669,64 @@ class LLM:
                 log.warning("LLM %s failed: %s", p, e)
                 i += 1
         raise LLMError("All LLM providers failed:\n  " + "\n  ".join(errors))
+
+    # -- tokens and the Cloudflare neuron budget ---------------------------------------------------------------
+    def _note_tokens(self, p: Provider) -> None:
+        """Count an answered call's tokens (this run, and the shared 24-hour ledger); for Cloudflare, also the
+        neurons they cost, in the same daily budget as the vision check and image generation."""
+        prompt, completion = getattr(p, "last_usage", (0, 0))
+        try:
+            self.ledger.record(p.name, prompt, completion)
+        except Exception:                                    # accounting never fails a call
+            log.debug("could not record token usage", exc_info=True)
+        budget = getattr(self, "neurons", None)
+        if p.name == "cloudflare" and budget is not None:
+            rin, rout = CF_TEXT_RATES.get(p.model, CF_TEXT_RATE_UNKNOWN)
+            budget.record(prompt * rin / 1e6 + completion * rout / 1e6, "text")
+
+    def _note_call_failed(self, p: Provider, error: BaseException) -> None:
+        self.note_failure(p.name, error)
+        try:
+            if p.name == "groq":
+                self.ledger.note_daily_limit("groq", str(error))     # a tokens-per-day 429 states Used / Limit
+        except Exception:
+            log.debug("could not record the daily limit", exc_info=True)
+        if p.name == "cloudflare" and _CF_EXHAUSTED_RE.search(str(error)):
+            budget = getattr(self, "neurons", None)
+            if budget is not None:
+                budget.note_exhausted()
+            self._cf_text_off("Cloudflare says the daily free allocation of neurons is used up")
+
+    def _cf_text_guard(self, p: Provider, system: str, user: str, max_tokens: int) -> None:
+        """Before a Cloudflare text call: stop if today's neuron budget cannot pay for it (a PermanentError, so
+        it is not retried and the next provider is tried)."""
+        budget = getattr(self, "neurons", None)
+        if budget is None:
+            return
+        rin, rout = CF_TEXT_RATES.get(p.model, CF_TEXT_RATE_UNKNOWN)
+        est = ((len(system) + len(user)) / 3.5) * rin / 1e6 + min(max_tokens, CF_TEXT_REPLY_CAP) * rout / 1e6
+        if not budget.can_spend(est, "text"):
+            self._cf_text_off(f"today's neuron budget is used up ({budget.spent_today():.0f} of {budget.daily})")
+            raise PermanentError(f"{p}: today's Cloudflare neuron budget cannot pay for this call (about "
+                                 f"{est:.0f} neurons)")
+
+    def _cf_text_off(self, why: str) -> None:
+        if not self.circuit_open("cloudflare"):
+            self.__dict__.setdefault("_cb_open", set()).add("cloudflare")
+            log.warning("Cloudflare text backup off for the rest of this run: %s", why)
+
+    def usage_summary(self) -> str:
+        """The end-of-run line: tokens per provider, and what is left of the daily window."""
+        try:
+            return self.ledger.summary()
+        except Exception:
+            return "LLM tokens this run: unavailable"
+
+    def finish_run(self) -> None:
+        try:
+            self.ledger.finish_run()
+        except Exception:
+            log.debug("could not record the run's tokens", exc_info=True)
 
     # -- circuit breaker (see CIRCUIT_PROVIDERS) ------------------------------------------------------------
     def circuit_open(self, name: str) -> bool:

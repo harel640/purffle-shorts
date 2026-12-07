@@ -26,6 +26,9 @@ log = logging.getLogger("purffle")
 # Rough Cloudflare Workers AI neuron cost of one FLUX.1-schnell image (used only to keep a daily reserve for
 # the vision check; the exact figure doesn't matter, only that gen stops before it eats the reserve).
 CF_FLUX_NEURONS = 720
+# A text-LLM call (the Cloudflare backup) may use the allocation down to this many neurons, so the vision check
+# keeps about 50 photo checks for the day.
+CF_TEXT_KEEP_NEURONS = 1000
 
 
 class NeuronBudget:
@@ -52,7 +55,7 @@ class NeuronBudget:
         return self._spent()
 
     def can_spend(self, cost: float, kind: str = "image") -> bool:
-        limit = self.daily - (self.reserve if kind == "image" else 0)
+        limit = self.daily - (self.reserve if kind == "image" else CF_TEXT_KEEP_NEURONS if kind == "text" else 0)
         return not self.exhausted and self._spent() + cost <= max(0, limit)
 
     def record(self, cost: float, kind: str = "image") -> None:

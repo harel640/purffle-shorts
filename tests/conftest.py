@@ -28,6 +28,12 @@ def _clean_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _usage_file(monkeypatch, tmp_path):
+    """The token ledger of a test run goes to a temp file, never to the real data/llm-usage.json."""
+    monkeypatch.setenv("LLM_USAGE_FILE", str(tmp_path / "llm-usage.json"))
+
+
+@pytest.fixture(autouse=True)
 def _no_search_suggestions(monkeypatch):
     """YouTube search suggestions and emoji images are network calls: off in tests unless a test fakes them."""
     from purffle_shorts import overlays, seo
