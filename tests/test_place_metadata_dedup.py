@@ -75,7 +75,8 @@ def _script(title="The Richest City That Vanished", hook="LOST CITY OF KINGS", d
     # Week 2: the headline itself, no "PLACE: " label in front (a label the writer added anyway is taken off)
     ("How did one of history's richest cities vanish in months?", "Hampi",
      "How did one of history's richest cities vanish in months? #shorts"),
-    ("HAMPI: How did a capital vanish in months?", "Hampi", "How did a capital vanish in months? #shorts"),
+    # week 4: a headline that does not name the place gets it on the end when it fits whole beside it
+    ("HAMPI: How did a capital vanish in months?", "Hampi", "How did a capital vanish in months? | Hampi #shorts"),
     ("A cave big enough to fly a jet through", "Gunung Mulu National Park",
      "A cave big enough to fly a jet through #shorts"),
 ])
@@ -87,16 +88,17 @@ def test_a_year_never_reaches_the_title():
     # Week 2: "VIGAN: Juan de Salcedo Founded City 1572" - dry date statements got 50-150 views
     t = final_title(_script(title="Church survived 1863 quake", hook="Only building left standing"), Settings(),
                     place="San Agustin Church")
-    assert t == "Only building left standing #shorts"
+    # week 4: the year goes out of the headline, which stays the title (the nameless hook no longer replaces it)
+    assert t == "Church survived quake | San Agustin Church #shorts"
     t = final_title(_script(title="Church survived 1863 quake", hook="Quake of 1863"), Settings(),
                     place="San Agustin Church")
-    assert t == "Church survived quake #shorts"
+    assert t == "Church survived quake | San Agustin Church #shorts"
 
 
 def test_a_long_headline_gives_way_to_the_short_hook():
     long = "Why does this ancient Shiva temple on the shore still stand after sixteen centuries of storms?"
     t = final_title(_script(title=long, hook="How did stone outlast the sea?"), Settings(), place="Gokarna")
-    assert t == "How did stone outlast the sea? #shorts"
+    assert t == "How did stone outlast the sea? | Gokarna #shorts"
     for place in ("Mahabaleshwar Temple", "Ban Gioc–Detian Falls", "Khangchendzonga National Park"):
         assert len(final_title(_script(title=long, hook=""), Settings(), place=place)) <= 68
 
