@@ -379,8 +379,9 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
     from .media import SkipTopic
 
     recent = [r for r in history.recent_places(PLACE_REUSE_DAYS) if r]
-    held = sorted({c for c in (r.rsplit(",", 1)[-1].strip() for r in recent) if c and history.country_quota_reason(
-        c, settings.place_country_gap_days, settings.place_country_week_max)})
+    held = [] if settings.relax_pacing else sorted(
+        {c for c in (r.rsplit(",", 1)[-1].strip() for r in recent) if c and history.country_quota_reason(
+            c, settings.place_country_gap_days, settings.place_country_week_max)})
     avoid_names = list(recent)
     rejected: list[str] = []
     lang = settings.language.split("-")[0]
@@ -409,7 +410,7 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
             label = f"{place}, {country}" if country else place
             if place_recently_used(place, country, recent):
                 why = "its name matches a place made in the last 90 days"
-            elif country and country in held:
+            elif country and country in held and not settings.relax_pacing:
                 why = f"{country} is held by country pacing"
             else:
                 page = article_page(title, lang, max_chars=200)
@@ -420,8 +421,8 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
                                                        place=place, country=country)
                     if made:
                         why = f"already made in the last {PLACE_REUSE_DAYS} days ({made})"
-                    elif country and history.country_quota_reason(country, settings.place_country_gap_days,
-                                                                  settings.place_country_week_max):
+                    elif (country and not settings.relax_pacing and history.country_quota_reason(
+                            country, settings.place_country_gap_days, settings.place_country_week_max)):
                         why = f"{country} is held by country pacing"
                     else:
                         log.info("Niche place: %s (%s)", label, page["title"])
@@ -477,7 +478,11 @@ def from_list(settings: Settings, history: History) -> Topic | None:
             continue
         too_soon = history.country_quota_reason(country, settings.place_country_gap_days,
                                                 settings.place_country_week_max)
-        if too_soon:                # not claimed: it stays on the list for a later run
+        if too_soon and settings.relax_pacing:
+            # The launcher's last resort (nothing on the list is usable and the fallbacks failed): a repeat
+            # country is better than no video. The 90-day rule above is NOT relaxed.
+            log.warning("Topic list: pacing relaxed - #%s %s taken although %s", e.get("rank", "?"), place, too_soon)
+        elif too_soon:              # not claimed: it stays on the list for a later run
             log.info("Topic list: #%s %s waits - %s", e.get("rank", "?"), place, too_soon)
             continue
         # Claimed (pending) now: a rule skip uses it up, an outage gives it back (Studio.make), and a run that
