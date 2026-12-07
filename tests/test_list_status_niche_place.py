@@ -177,3 +177,51 @@ def test_draft_names_the_niche_place_before_writing_the_script(tmp_path, monkeyp
         st.draft()
     assert calls == ["place", "script"]
     assert st._pick.place == "Nisa" and st._pick.wiki_title == "Nisa, Turkmenistan"
+
+
+# ------------------------------------------------------------------ Dec 7: pacing relaxed as a last resort
+def _held(tmp_path, extra=None):
+    """A list whose only place is held by pacing (2 India videos this week)."""
+    h = History(tmp_path / "history.db")
+    for i in range(2):
+        h.add_video(status="uploaded", title=str(i), resolved_place=f"Other{i}, India", country="India")
+    s = Settings(topic_list_file=str(_list(tmp_path, [_p("Kangra Fort", "India")])), place_country_week_max=2,
+                 **(extra or {}))
+    return s, h
+
+
+def test_a_held_list_place_waits_by_default(tmp_path):
+    s, h = _held(tmp_path)
+    assert T.from_list(s, h) is None and T.list_status(s, h)["usable"] == 0
+
+
+def test_relaxed_pacing_takes_the_held_place_and_says_so(tmp_path, caplog):
+    s, h = _held(tmp_path, {"relax_pacing": True})
+    with caplog.at_level(logging.INFO, logger="purffle"):
+        t = T.from_list(s, h)
+    assert t.place == "Kangra Fort" and "pacing relaxed" in caplog.text
+
+
+def test_relaxed_pacing_does_not_relax_the_90_day_rule(tmp_path):
+    s, h = _held(tmp_path, {"relax_pacing": True})
+    h.add_video(status="uploaded", title="k", resolved_place="Kangra Fort, India", country="India", wiki_page="Kangra Fort")
+    assert T.from_list(s, h) is None
+
+
+def test_relaxed_pacing_lets_the_niche_fallback_use_a_held_country(tmp_path, monkeypatch):
+    h = History(tmp_path / "history.db")
+    for i in range(2):
+        h.add_video(status="uploaded", title=str(i), resolved_place=f"Other{i}, India", country="India")
+    _pages(monkeypatch, {"Pulga": PAGES["Pulga"]})
+    s = Settings(place_country_week_max=2, relax_pacing=True)
+    llm = _LLM([_cand("Pulga", "India")])
+    assert T.niche_place(llm, s, h, "x").place == "Pulga"
+    assert "enough videos this week" not in llm.prompts[0]
+
+
+def test_relax_pacing_is_an_environment_setting(monkeypatch):
+    from purffle_shorts.config import Settings as S
+    monkeypatch.setenv("RELAX_PACING", "true")
+    assert S.from_env().relax_pacing is True
+    monkeypatch.delenv("RELAX_PACING")
+    assert S.from_env().relax_pacing is False

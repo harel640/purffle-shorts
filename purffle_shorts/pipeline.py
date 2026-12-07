@@ -1032,7 +1032,9 @@ class Studio:
                         raise SkipTopic(f"place '{place}' was already made in the last {PLACE_REUSE_DAYS} days ({why})")
                     too_soon = self.history.country_quota_reason(pick.country or country, s.place_country_gap_days,
                                                                  s.place_country_week_max)
-                    if too_soon:
+                    if too_soon and s.relax_pacing:
+                        log.warning("Country pacing relaxed: %s", too_soon)
+                    elif too_soon:
                         raise SkipTopic(f"country pacing: {too_soon}")
             # Sensitive-region policy skip (separate from travel advisories): by the RESOLVED place's
             # region/province ONLY — not by words that merely appear in the narration or article. A village
