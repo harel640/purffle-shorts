@@ -527,7 +527,9 @@ def test_groq_refusing_its_json_mode_steps_down_to_plain_json_prompting(monkeypa
     text = p.complete("system text", "user text", schema={"type": "object"})
     assert L.extract_json(text) == {"places": []}               # chatter around the object does not matter
     assert "response_format" in sent[0] and "response_format" not in sent[1]
-    assert sent[1]["messages"][0]["content"] == "system text" + L.PLAIN_JSON_SUFFIX
+    sys1 = sent[1]["messages"][0]["content"]
+    assert sys1.startswith("system text") and sys1.endswith(L.PLAIN_JSON_SUFFIX)
+    assert '{"type":"object"}' in sys1                          # the schema is in the prompt: nothing enforces it now
     p.complete("system text", "user text", schema={"type": "object"})
     assert "response_format" not in sent[2]                     # remembered: no more refused calls this run
     assert len(sent) == 3
@@ -554,3 +556,45 @@ def test_a_refused_json_mode_is_not_retried_by_the_chain_as_a_plain_failure(tmp_
     groq = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
     llm = _chain(tmp_path, monkeypatch, groq)
     assert llm.complete_json("s", "u", schema={"type": "object"}) == {"ok": True}
+
+
+# ------------------------------------------------------------------------------------------------ schema in the prompt
+SCHEMA = {"type": "object", "properties": {"places": {"type": "array", "items": {"type": "object"}}},
+          "required": ["places"], "additionalProperties": False}
+
+
+def _capture(monkeypatch):
+    sent = []
+
+    class S:
+        def post(self, url, json=None, headers=None, timeout=None):
+            sent.append(json)
+            return _Resp({"choices": [{"message": {"content": '{"places": []}'}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(L, "http", lambda: S())
+    return sent
+
+
+def test_json_mode_puts_the_schema_in_the_prompt_because_nothing_enforces_the_keys(monkeypatch):
+    """Dec 10: Groq/Cloudflare in JSON mode chose their own key names, so the Scout's rounds found 0 candidates."""
+    sent = _capture(monkeypatch)
+    groq = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
+    groq.complete("Find places.", "go", schema=SCHEMA)
+    assert sent[0]["response_format"] == {"type": "json_object"}
+    sysmsg = sent[0]["messages"][0]["content"]
+    assert sysmsg.startswith("Find places.") and L.SCHEMA_HINT.strip() in sysmsg and '"places"' in sysmsg
+
+
+def test_a_strict_schema_is_not_repeated_in_the_prompt(monkeypatch):
+    sent = _capture(monkeypatch)
+    gem = L.OpenAICompatible(L.PRESETS["gemini"], "gemini-x", "k", L.PRESETS["gemini"].base_url)
+    gem.complete("Find places.", "go", schema=SCHEMA)
+    assert sent[0]["response_format"]["type"] == "json_schema"
+    assert sent[0]["messages"][0]["content"] == "Find places."
+
+
+def test_a_call_without_a_schema_gets_its_prompt_unchanged(monkeypatch):
+    sent = _capture(monkeypatch)
+    groq = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
+    groq.complete("Find places.", "go", schema={})
+    assert sent[0]["messages"][0]["content"] == "Find places."
