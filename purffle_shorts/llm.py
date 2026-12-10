@@ -50,6 +50,19 @@ def _is_truncated(error: Exception) -> bool:
     return bool(_TRUNCATED_RE.search(str(error)))
 
 
+# Groq's JSON mode rejects a reply that is not valid JSON on ITS side: HTTP 400 "json_validate_failed" ("Failed to
+# validate JSON"), with the model's text in failed_generation. Dec 10: every Scout top-up round of the week failed
+# that way. The endpoint cannot do strict JSON for this model: step down to plain JSON prompting and our own parser
+# (extract_json, which takes the first complete object). An EMPTY failed_generation is a cut-off reply instead (above).
+_JSON_REFUSED_RE = re.compile(r"json_validate_failed|failed to (?:validate|generate|parse) json", re.I)
+PLAIN_JSON_SUFFIX = "\n\nReply with ONE valid JSON object and nothing else: no code fence, no commentary."
+
+
+def _is_json_refused(error: Exception) -> bool:
+    t = str(error)
+    return bool(_JSON_REFUSED_RE.search(t)) and not _TRUNCATED_RE.search(t)
+
+
 def _fitting_reply_tokens(system: str, user: str, limit: int = 0) -> int:
     """The largest max_tokens with which a Groq request is sure to be accepted: Groq sizes a request whose
     max_tokens fits as prompt + max_tokens. The prompt is estimated generously (3.4 characters a token; the
@@ -373,6 +386,7 @@ class OpenAICompatible(Provider):
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
         self._json_mode = preset.json_mode
         self._effort_ok = True        # Cloudflare: dropped for good if it refuses reasoning_effort
+        self._plain_json = False      # the endpoint refused its JSON mode: prompt for JSON, parse it ourselves
         self._schema_mode = preset.schema_mode and os.getenv("LLM_JSON_SCHEMA", "true").lower() not in ("0", "false")
 
     def _is_reasoning_model(self) -> bool:
@@ -388,7 +402,8 @@ class OpenAICompatible(Provider):
     def complete(self, system, user, *, schema=None, temperature=0.9, max_tokens=4000, effort=None) -> str:
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "messages": [{"role": "system", "content": system + (PLAIN_JSON_SUFFIX if self._plain_json else "")},
+                         {"role": "user", "content": user}],
         }
         if self.name == "cloudflare" and self.takes_effort() and self._effort_ok:
             effort = "low"                                   # always: its reasoning ate the reply budget
@@ -400,7 +415,9 @@ class OpenAICompatible(Provider):
             payload["temperature"] = temperature
             floor = CF_TEXT_MIN_REPLY_TOKENS if self.name == "cloudflare" else MIN_REASONING_REPLY_TOKENS
             payload["max_tokens"] = max(max_tokens, floor) if self.hides_reasoning() else max_tokens
-        if schema and self._schema_mode:
+        if self._plain_json:
+            pass                                             # no response_format at all
+        elif schema and self._schema_mode:
             # Strict structured output: the reply is guaranteed to have exactly the keys and types asked for.
             payload["response_format"] = {"type": "json_schema",
                                           "json_schema": {"name": "reply", "schema": schema, "strict": True}}
@@ -420,6 +437,11 @@ class OpenAICompatible(Provider):
         except PermanentError as e:
             fmt = payload.get("response_format", {}).get("type")
             text = str(e).lower()
+            if fmt and _is_json_refused(e):
+                self._plain_json = True                      # for the rest of the run, this provider
+                log.info("%s: JSON mode refused a reply (json_validate_failed); using plain JSON prompting", self)
+                return self.complete(system, user, schema=schema, temperature=temperature, max_tokens=max_tokens,
+                                     effort=effort)
             if "reasoning_effort" in payload and "reasoning" in text and self.name == "cloudflare":
                 self._effort_ok = False                      # this endpoint does not take it: go without
                 log.info("%s: no reasoning_effort support; asking without it", self)
