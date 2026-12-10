@@ -497,3 +497,60 @@ def test_the_neuron_estimate_for_cloudflare_text_uses_the_larger_reply_budget(tm
     budget.record(8700, "image")                       # 1,300 left above the 1,000 kept for vision: ~300 free
     with pytest.raises(L.LLMError, match="neuron budget"):
         llm.complete_json("s", "u", schema={}, max_tokens=500)       # 6,000 reply tokens = ~409 neurons
+
+
+# ------------------------------------------------------------------------------------------------ Groq json_validate_failed
+# Dec 10: every Scout top-up round failed with Groq's HTTP 400 json_validate_failed ("Failed to validate JSON").
+GROQ_JSON_REFUSED = ('{"error":{"message":"Failed to validate JSON. Please adjust your prompt. See \'failed_generation\' '
+                     'for more details.","type":"invalid_request_error","code":"json_validate_failed",'
+                     '"failed_generation":"{\\"places\\": [{\\"place\\": \\"Wat Phou\\"'
+                     '}"}}')
+
+
+class _R400(_Resp):
+    status_code = 400
+
+
+def test_groq_refusing_its_json_mode_steps_down_to_plain_json_prompting(monkeypatch):
+    sent = []
+
+    class S:
+        def post(self, url, json=None, headers=None, timeout=None):
+            sent.append(json)
+            if "response_format" in json:
+                return _R400({"error": GROQ_JSON_REFUSED})
+            return _Resp({"choices": [{"message": {"content": 'Sure!\n{"places": []}\nHope that helps.'},
+                                       "finish_reason": "stop"}], "usage": {"prompt_tokens": 9, "completion_tokens": 4}})
+
+    monkeypatch.setattr(L, "http", lambda: S())
+    p = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
+    text = p.complete("system text", "user text", schema={"type": "object"})
+    assert L.extract_json(text) == {"places": []}               # chatter around the object does not matter
+    assert "response_format" in sent[0] and "response_format" not in sent[1]
+    assert sent[1]["messages"][0]["content"] == "system text" + L.PLAIN_JSON_SUFFIX
+    p.complete("system text", "user text", schema={"type": "object"})
+    assert "response_format" not in sent[2]                     # remembered: no more refused calls this run
+    assert len(sent) == 3
+
+
+def test_a_cut_off_empty_generation_is_not_mistaken_for_a_json_refusal():
+    cut = RuntimeError('groq: HTTP 400 - {"error":{"message":"max completion tokens reached before generating a '
+                       'valid document","code":"json_validate_failed","failed_generation":""}}')
+    assert L._is_truncated(cut) and not L._is_json_refused(cut)
+    assert L._is_json_refused(RuntimeError("groq: HTTP 400 - json_validate_failed"))
+    assert not L._is_json_refused(RuntimeError("HTTP 503 high demand"))
+
+
+def test_a_refused_json_mode_is_not_retried_by_the_chain_as_a_plain_failure(tmp_path, monkeypatch):
+    """Through complete_json: the provider answers on its own step-down, so no other provider is needed."""
+    class S:
+        def post(self, url, json=None, headers=None, timeout=None):
+            if "response_format" in json:
+                return _R400({"error": GROQ_JSON_REFUSED})
+            return _Resp({"choices": [{"message": {"content": '{"ok": true}\n{"ok": false}'},
+                                       "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(L, "http", lambda: S())
+    groq = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
+    llm = _chain(tmp_path, monkeypatch, groq)
+    assert llm.complete_json("s", "u", schema={"type": "object"}) == {"ok": True}

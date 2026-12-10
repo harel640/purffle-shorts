@@ -1095,9 +1095,30 @@ def _thread_tokens(text: str) -> set[str]:
     return {_stem(w) for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in _THREAD_STOP}
 
 
+# Dec 10, Bidar Fort: the title "How a Ruler Died Inside His Own Palace" was dated 2011 by the article sentence
+# "The song 'Ishq Sufiyaana' from the hit Bollywood film of 2011, The Dirty Picture was shot at the fort" - "shot" is
+# a violence word and the sentence shares "fort" and "palace" with the title. A sentence about a film, a book, a
+# song, tourism, restoration or a museum does not tell the death or the event, so it neither matches a script
+# sentence nor dates it. ("Shot" with a camera, "killed" in a novel's plot, a restored palace: none is the event.)
+_NOT_THE_EVENT_RE = re.compile(
+    r"\b(films?|filmed|filming|movies?|bollywood|hollywood|tollywood|kollywood|cinema\w*|songs?|soundtrack|"
+    r"albums?|music videos?|novels?|books?|authors?|poems?|poets?|documentar(?:y|ies)|televis\w*|tv (?:series|show)|"
+    r"web series|episodes?|serials?|screenplay|actors?|actress(?:es)?|directors?|shooting locations?|"
+    r"tourists?|tourism|tourist attractions?|visitors?|sightseeing|travell?ers?|guides?|restor\w+|renovat\w+|"
+    r"conserv\w+|archaeological survey|museums?|exhibitions?|festivals?|heritage site|unesco|"
+    r"entry fee|opening hours|open to the public)\b", re.I)
+
+
+def _tells_an_event(sentence: str) -> bool:
+    """False for an article sentence that is about a film, book, tourism, restoration or the like."""
+    return not _NOT_THE_EVENT_RE.search(sentence)
+
+
 def _article_hits(sentence: str, article: str) -> list[tuple[str, list[str]]]:
     """The article's sentences that tell the same violence or death as ``sentence``: those naming it that share
-    the most words (at least 2) with it, each with up to 4 sentences before it in its paragraph."""
+    the most words (at least 2) with it, each with up to 4 sentences before it in its paragraph. Sentences about
+    films, books, tourism, restoration and the like do not tell an event and are left out, as are such sentences
+    among the ones before it (they date the film, not the death)."""
     if not article:
         return []
     mine = _thread_tokens(sentence)
@@ -1105,14 +1126,14 @@ def _article_hits(sentence: str, article: str) -> list[tuple[str, list[str]]]:
     for para in re.split(r"\n\s*\n|\n(?==)", article):
         sents = [x for x in re.split(r"(?<=[.!?])\s+|\n", para) if x.strip()]
         for i, s in enumerate(sents):
-            if not _VIOLENCE_RE.search(s):
+            if not _VIOLENCE_RE.search(s) or not _tells_an_event(s):
                 continue
             shared = len(mine & _thread_tokens(s))
             if shared < 2 or shared < best:
                 continue
             if shared > best:
                 best, hits = shared, []
-            hits.append((s, sents[max(0, i - 4):i]))
+            hits.append((s, [b for b in sents[max(0, i - 4):i] if _tells_an_event(b)]))
     return hits
 
 
