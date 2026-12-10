@@ -55,6 +55,7 @@ def _is_truncated(error: Exception) -> bool:
 # that way. The endpoint cannot do strict JSON for this model: step down to plain JSON prompting and our own parser
 # (extract_json, which takes the first complete object). An EMPTY failed_generation is a cut-off reply instead (above).
 _JSON_REFUSED_RE = re.compile(r"json_validate_failed|failed to (?:validate|generate|parse) json", re.I)
+SCHEMA_HINT = "\n\nReturn ONE JSON object that matches this JSON Schema exactly, using these key names:\n"
 PLAIN_JSON_SUFFIX = "\n\nReply with ONE valid JSON object and nothing else: no code fence, no commentary."
 
 
@@ -389,6 +390,20 @@ class OpenAICompatible(Provider):
         self._plain_json = False      # the endpoint refused its JSON mode: prompt for JSON, parse it ourselves
         self._schema_mode = preset.schema_mode and os.getenv("LLM_JSON_SCHEMA", "true").lower() not in ("0", "false")
 
+    def _strict(self, schema) -> bool:
+        return bool(schema) and self._schema_mode and not self._plain_json
+
+    def _system_text(self, system: str, schema) -> str:
+        """The system prompt, plus the schema when the endpoint is NOT enforcing it. A strict json_schema forces the
+        reply's keys; JSON mode and plain prompting do not - Dec 10, the Scout's place rounds all came back as
+        "0 new candidates" because Groq/Cloudflare, in JSON mode, chose their own key names for "places"."""
+        text = system
+        if schema and not self._strict(schema):
+            text += SCHEMA_HINT + json.dumps(schema, separators=(",", ":"))
+        if self._plain_json:
+            text += PLAIN_JSON_SUFFIX
+        return text
+
     def _is_reasoning_model(self) -> bool:
         return bool(re.match(r"^(o\d|gpt-5)", self.model.split("/")[-1]))
 
@@ -402,7 +417,7 @@ class OpenAICompatible(Provider):
     def complete(self, system, user, *, schema=None, temperature=0.9, max_tokens=4000, effort=None) -> str:
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "system", "content": system + (PLAIN_JSON_SUFFIX if self._plain_json else "")},
+            "messages": [{"role": "system", "content": self._system_text(system, schema)},
                          {"role": "user", "content": user}],
         }
         if self.name == "cloudflare" and self.takes_effort() and self._effort_ok:
