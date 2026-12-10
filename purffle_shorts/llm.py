@@ -39,7 +39,11 @@ GROQ_TPM_LIMIT = int(os.getenv("GROQ_TPM_LIMIT", "8000"))
 MIN_REASONING_REPLY_TOKENS = 1500
 # A reply cut off by max_tokens: "max completion tokens reached", or JSON validation failing on an empty
 # generation. Retried once with more room.
-_TRUNCATED_RE = re.compile(r"max completion tokens reached|failed_generation\W+\"\"", re.I)
+# Dec 8-9: Cloudflare's gpt-oss answered "empty reply (finish_reason=length)" three times - its hidden reasoning
+# used the whole reply budget - and the retry did not fire because only Groq's wording was matched. Any provider's
+# "stopped at the length limit" (OpenAI-style finish_reason=length, Anthropic's max_tokens) now counts.
+_TRUNCATED_RE = re.compile(r"max completion tokens reached|failed_generation\W+\"\"|finish_reason\W{0,3}length|"
+                           r"cut off at the token limit", re.I)
 
 
 def _is_truncated(error: Exception) -> bool:
@@ -126,6 +130,11 @@ CF_TEXT_RATES = {                       # model: (neurons per M input tokens, ne
 }
 CF_TEXT_RATE_UNKNOWN = (40000, 205000)  # a model not listed: assume the dearest tier, so the budget errs safe
 CF_TEXT_REPLY_CAP = 6000                # tokens assumed for the reply when estimating before a call
+# gpt-oss spends hidden reasoning tokens out of the reply budget (Dec 8-9: three empty replies at the 1,500 floor
+# that Groq gets). Cloudflare text always asks for LOW reasoning effort and gets at least this much room; a reply
+# cut off anyway is retried once with much more (CUT_OFF_MAX_REPLY).
+CF_TEXT_MIN_REPLY_TOKENS = 6000
+CUT_OFF_MAX_REPLY = 16000
 
 
 def cf_vision_neurons(jpeg: bytes, body: dict | None = None) -> float:
@@ -308,6 +317,16 @@ def extract_json(text: str) -> dict[str, Any]:
             return val
     except json.JSONDecodeError:
         pass
+    # Dec 7-9, "Extra data: line 1 column 262": gpt-oss on Groq followed a complete JSON object with more text (or
+    # a second object). The first complete object is the answer; whatever trails it is ignored.
+    pos = t.find("{")
+    if pos != -1:
+        try:
+            val, _ = json.JSONDecoder().raw_decode(t, pos)
+            if isinstance(val, dict):
+                return val
+        except json.JSONDecodeError:
+            pass                   # not one clean object (e.g. a trailing comma): the repair below
     start, end = t.find("{"), t.rfind("}")
     if start != -1 and end > start:
         chunk = t[start:end + 1]
@@ -353,13 +372,14 @@ class OpenAICompatible(Provider):
         self.name, self.preset, self.model = preset.name, preset, model
         self.api_key, self.base_url = api_key, base_url.rstrip("/")
         self._json_mode = preset.json_mode
+        self._effort_ok = True        # Cloudflare: dropped for good if it refuses reasoning_effort
         self._schema_mode = preset.schema_mode and os.getenv("LLM_JSON_SCHEMA", "true").lower() not in ("0", "false")
 
     def _is_reasoning_model(self) -> bool:
         return bool(re.match(r"^(o\d|gpt-5)", self.model.split("/")[-1]))
 
     def takes_effort(self) -> bool:
-        return self.name == "groq" and "gpt-oss" in self.model
+        return self.name in ("groq", "cloudflare") and "gpt-oss" in self.model
 
     def hides_reasoning(self) -> bool:
         """An open-weight reasoning model (gpt-oss) whose hidden reasoning tokens are charged to max_tokens."""
@@ -370,14 +390,16 @@ class OpenAICompatible(Provider):
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
-        if effort and self.takes_effort():
+        if self.name == "cloudflare" and self.takes_effort() and self._effort_ok:
+            effort = "low"                                   # always: its reasoning ate the reply budget
+        if effort and self.takes_effort() and (self.name != "cloudflare" or self._effort_ok):
             payload["reasoning_effort"] = effort
         if self._is_reasoning_model():
             payload["max_completion_tokens"] = max(max_tokens, 8000)  # room for hidden reasoning tokens
         else:
             payload["temperature"] = temperature
-            payload["max_tokens"] = (max(max_tokens, MIN_REASONING_REPLY_TOKENS) if self.hides_reasoning()
-                                     else max_tokens)
+            floor = CF_TEXT_MIN_REPLY_TOKENS if self.name == "cloudflare" else MIN_REASONING_REPLY_TOKENS
+            payload["max_tokens"] = max(max_tokens, floor) if self.hides_reasoning() else max_tokens
         if schema and self._schema_mode:
             # Strict structured output: the reply is guaranteed to have exactly the keys and types asked for.
             payload["response_format"] = {"type": "json_schema",
@@ -398,6 +420,11 @@ class OpenAICompatible(Provider):
         except PermanentError as e:
             fmt = payload.get("response_format", {}).get("type")
             text = str(e).lower()
+            if "reasoning_effort" in payload and "reasoning" in text and self.name == "cloudflare":
+                self._effort_ok = False                      # this endpoint does not take it: go without
+                log.info("%s: no reasoning_effort support; asking without it", self)
+                return self.complete(system, user, schema=schema, temperature=temperature, max_tokens=max_tokens,
+                                     effort=effort)
             named = any(k in text for k in ("response_format", "json_schema", "schema", "structured"))
             # Strict schemas are newer: a plain "bad request" from an endpoint in that mode is worth one retry
             # without it (an auth error would fail the same way and is reported as such).
@@ -611,7 +638,8 @@ class LLM:
             # only a tight budget asks for short reasoning.
             fit = min(max_tokens, _fitting_reply_tokens(system, user)) if i in shrunk else max_tokens
             if i in grown:                 # the reply was cut off: much more room, as much as is sure to fit
-                fit = max(fit, min(max(4 * fit, 4000), _fitting_reply_tokens(system, user)))
+                room = (_fitting_reply_tokens(system, user) if p.name == "groq" else CUT_OFF_MAX_REPLY)
+                fit = max(fit, min(max(4 * fit, 4000), room))
             small_effort = "low" if i in shrunk and fit < 3800 else effort
 
             def _call(p=p, fit=fit, small_effort=small_effort, takes_effort=takes_effort):
@@ -704,7 +732,8 @@ class LLM:
         if budget is None:
             return
         rin, rout = CF_TEXT_RATES.get(p.model, CF_TEXT_RATE_UNKNOWN)
-        est = ((len(system) + len(user)) / 3.5) * rin / 1e6 + min(max_tokens, CF_TEXT_REPLY_CAP) * rout / 1e6
+        est = (((len(system) + len(user)) / 3.5) * rin / 1e6
+               + max(max_tokens, CF_TEXT_MIN_REPLY_TOKENS) * rout / 1e6)
         if not budget.can_spend(est, "text"):
             self._cf_text_off(f"today's neuron budget is used up ({budget.spent_today():.0f} of {budget.daily})")
             raise PermanentError(f"{p}: today's Cloudflare neuron budget cannot pay for this call (about "

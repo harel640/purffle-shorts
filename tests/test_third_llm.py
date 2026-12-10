@@ -366,3 +366,134 @@ def test_the_cost_of_a_model_without_a_listed_price_is_estimated_high(tmp_path, 
     llm = _chain(tmp_path, monkeypatch, cf, neurons=budget)
     llm.complete_json("s", "u", schema={})
     assert budget.spent_today() == pytest.approx(1000 * 40000 / 1e6 + 1000 * 205000 / 1e6, abs=0.5)
+
+
+# ------------------------------------------------------------------------------------------------ Dec 10 fixes
+# The raw replies were not logged: the logs hold only "Extra data: line 1 column 262 (char 261)" (and 295, 316,
+# 331, 344 ...), i.e. a complete JSON object that ends at that character followed by more text. These replies have
+# that shape: the object, then chatter or a second object.
+OBJ = '{"place": "Wat Phou", "country": "Laos", "why": "Khmer temple complex below a sacred mountain"}'
+
+
+@pytest.mark.parametrize("reply", [
+    OBJ + "\n\nLet me know if you need anything else.",
+    OBJ + "\n" + '{"place": "Hampi", "country": "India", "why": "x"}',
+    OBJ + "```",
+    "Here is the JSON:\n" + OBJ + "\nDone.",
+    "```json\n" + OBJ + "\n```\nNote: the place is real.",
+    OBJ + " }",
+])
+def test_the_first_complete_json_object_is_the_answer_and_trailing_text_is_ignored(reply):
+    assert L.extract_json(reply)["place"] == "Wat Phou"
+
+
+def test_the_error_position_of_the_logged_failures_is_what_extra_data_means():
+    reply = OBJ + "\n" + OBJ
+    with pytest.raises(json.JSONDecodeError, match="Extra data"):
+        json.loads(reply)                                   # what used to fail, at the column of the first object's end
+    assert L.extract_json(reply) == json.loads(OBJ)
+
+
+def test_a_trailing_comma_inside_the_object_is_still_repaired_not_mistaken_for_a_nested_object():
+    assert L.extract_json('{"scenes": [{"x": 1}, {"y": 2},], "n": 3,}') == {"scenes": [{"x": 1}, {"y": 2}], "n": 3}
+
+
+def test_a_reply_without_any_json_is_still_an_error():
+    with pytest.raises(L.LLMError):
+        L.extract_json("I cannot help with that.")
+
+
+@pytest.mark.parametrize("text", [
+    "cloudflare:@cf/openai/gpt-oss-120b: empty reply (finish_reason=length)",
+    "x: empty reply (finish_reason=length)",
+    "openai: reply stopped (finish_reason='length')",
+    "anthropic:m: the reply was cut off at the token limit",
+    "max completion tokens reached before generating a valid document",
+])
+def test_every_providers_cut_off_wording_counts_as_truncated(text):
+    assert L._is_truncated(RuntimeError(text))
+    assert not L._is_truncated(RuntimeError("HTTP 503 high demand"))
+    assert not L._is_truncated(RuntimeError("finish_reason=stop"))
+
+
+def test_a_cut_off_cloudflare_reply_is_retried_once_with_much_more_room(tmp_path, monkeypatch):
+    seen = []
+
+    class P(FakeProvider):
+        def complete(self, system, user, *, schema=None, temperature=0.9, max_tokens=4000, **kw):
+            seen.append(max_tokens)
+            if len(seen) == 1:
+                raise L.LLMError("cloudflare:@cf/openai/gpt-oss-120b: empty reply (finish_reason=length)")
+            self.last_usage = (1000, 5000)
+            return '{"ok": 1}'
+
+    cf = P("cloudflare", ["unused"])
+    llm = _chain(tmp_path, monkeypatch, cf)
+    assert llm.complete_json("s", "u", schema={}, max_tokens=1200) == {"ok": 1}
+    assert seen == [1200, 4800]                              # one retry with 4x the room, not Groq's 8k-minute size
+    assert llm.last_used.startswith("cloudflare")
+
+
+def test_cut_off_room_for_a_provider_other_than_groq_is_not_capped_by_groqs_per_minute_limit(tmp_path, monkeypatch):
+    seen = []
+
+    class P(FakeProvider):
+        def complete(self, system, user, *, schema=None, temperature=0.9, max_tokens=4000, **kw):
+            seen.append(max_tokens)
+            if len(seen) == 1:
+                raise L.LLMError("m: empty reply (finish_reason=length)")
+            return '{"ok": 1}'
+
+    llm = _chain(tmp_path, monkeypatch, P("openrouter", ["x"]))
+    llm.complete_json("s" * 30_000, "u", schema={}, max_tokens=3000)    # a prompt far beyond Groq's 8k-token minute
+    assert seen == [3000, 12000]
+
+
+def test_cloudflare_text_gets_a_large_reply_budget_and_low_reasoning_effort(monkeypatch):
+    sent = []
+
+    class S:
+        def post(self, url, json=None, headers=None, timeout=None):
+            sent.append(json)
+            return _Resp({"choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"}],
+                          "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+
+    monkeypatch.setattr(L, "http", lambda: S())
+    cf = L.OpenAICompatible(L.PRESETS["cloudflare"], "@cf/openai/gpt-oss-120b", "tok", "https://x/ai/v1")
+    cf.complete("s", "u", schema={}, max_tokens=800, effort="high")
+    assert sent[0]["max_tokens"] == L.CF_TEXT_MIN_REPLY_TOKENS == 6000
+    assert sent[0]["reasoning_effort"] == "low"                 # whatever was asked
+    cf.complete("s", "u", schema={}, max_tokens=9000)
+    assert sent[1]["max_tokens"] == 9000 and sent[1]["reasoning_effort"] == "low"
+    groq = L.OpenAICompatible(L.PRESETS["groq"], "openai/gpt-oss-120b", "k", L.PRESETS["groq"].base_url)
+    groq.complete("s", "u", schema={}, max_tokens=800)
+    assert sent[2]["max_tokens"] == L.MIN_REASONING_REPLY_TOKENS and "reasoning_effort" not in sent[2]
+
+
+def test_cloudflare_drops_reasoning_effort_if_the_endpoint_refuses_it(monkeypatch):
+    sent = []
+
+    class S:
+        def post(self, url, json=None, headers=None, timeout=None):
+            sent.append(dict(json))
+            if "reasoning_effort" in json:
+                r = _Resp({"errors": [{"message": "unknown field reasoning_effort"}]})
+                r.status_code = 400
+                return r
+            return _Resp({"choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(L, "http", lambda: S())
+    cf = L.OpenAICompatible(L.PRESETS["cloudflare"], "@cf/openai/gpt-oss-120b", "tok", "https://x/ai/v1")
+    assert cf.complete("s", "u", schema={}) == '{"a": 1}'
+    assert "reasoning_effort" in sent[0] and "reasoning_effort" not in sent[1]
+    cf.complete("s", "u", schema={})
+    assert "reasoning_effort" not in sent[2]                    # remembered for the rest of the run
+
+
+def test_the_neuron_estimate_for_cloudflare_text_uses_the_larger_reply_budget(tmp_path, monkeypatch):
+    budget = M.NeuronBudget(_Hist(), 10000, 3500)
+    cf = FakeProvider("cloudflare", ['{"ok": 1}'])
+    llm = _chain(tmp_path, monkeypatch, cf, neurons=budget)
+    budget.record(8700, "image")                       # 1,300 left above the 1,000 kept for vision: ~300 free
+    with pytest.raises(L.LLMError, match="neuron budget"):
+        llm.complete_json("s", "u", schema={}, max_tokens=500)       # 6,000 reply tokens = ~409 neurons
