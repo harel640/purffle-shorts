@@ -768,6 +768,7 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "", place
         role = {"title": "TITLE", "hook": "HOOK", "opening": "OPENING"}
         rule_kind = {"title": "title", "hook": "hook_text", "opening": "opening"}
         chosen: dict[str, dict] = {}
+        alts: list[str] = []                 # the other supported titles, best first
 
         def try_candidates(options: dict[str, list[str]], stage: str) -> None:
             """Check every candidate in one batch; keep, per part, the first supported one that also meets the
@@ -797,6 +798,9 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "", place
                 meets = [r for r in good if not vague_hook_reason(r["text"], rule_kind[k], nm)]
                 # the strongest supported candidate: a dramatic event or a named person over a generic noun
                 best = max(meets, key=lambda r: headline_score(r["text"], nm)) if meets else None
+                if k == "title":                     # Dec 12: the best one was 66 characters; keep the others to try
+                    alts[:] = [r["text"] for r in sorted(good, key=lambda r: headline_score(r["text"], nm),
+                                                        reverse=True) if not detached_reason(r["text"])]
                 if best is None:
                     # one that misses the curiosity rule still goes out - but never one that cannot stand alone
                     alone = [r for r in good if k == "opening" or not (detached_reason(r["text"])
@@ -848,6 +852,7 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "", place
                              sum(r["verdict"] != "unsupported" for r in judged), len(judged))
                     won = next((r for r in judged if r["verdict"] != "unsupported"), None)
                     if won is not None:
+                        alts[:] = [r["text"] for r in judged if r["verdict"] != "unsupported"]
                         chosen["title"] = won
                         log.warning("Claim check: no supported headline question; the title is the best-supported "
                                     "sentence, rewritten to stand alone: %s", won["text"])
@@ -861,6 +866,8 @@ def verify_claims(llm, script, source_text: str, *, place_words: str = "", place
         for k in which:
             r = chosen.get(k)
             if r is not None:
+                if k == "title":
+                    script.title_alternates = [a for a in dict.fromkeys(alts) if a != r["text"]]
                 setattr(script, "title" if k == "title" else "hook_text", r["text"])
                 r["id"], r["rewritten"] = len(rows), True
                 rows.append(r)

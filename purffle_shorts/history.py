@@ -94,6 +94,9 @@ CREATE TABLE IF NOT EXISTS ideas (
     used_at TEXT, video_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS place_rejections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL, place TEXT NOT NULL, kind TEXT NOT NULL, reason TEXT, source TEXT);
 CREATE INDEX IF NOT EXISTS videos_status ON videos (status);
 CREATE INDEX IF NOT EXISTS videos_youtube_id ON videos (youtube_id);
 CREATE INDEX IF NOT EXISTS videos_uploaded_at ON videos (uploaded_at);
@@ -351,6 +354,18 @@ class History:
     def finish_topic(self, key: str) -> None:
         """The run is done with its claim - a video was made, or the place broke a rule: used for good."""
         self._exec("UPDATE topics_used SET pending = NULL WHERE key = ?", (key.lower(),))
+
+    # -- places the story filters turned away (the Monday review: are the filters too strict?) --
+    def note_rejection(self, place: str, kind: str, reason: str = "", source: str = "") -> None:
+        self._exec("INSERT INTO place_rejections (at, place, kind, reason, source) VALUES (?, ?, ?, ?, ?)",
+                   (now_iso(), place, kind, reason, source))
+
+    def rejection_counts(self, days: int = 7) -> dict[str, int]:
+        """{filter kind: places rejected in the last ``days`` days}, most frequent first."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+        rows = self._all("SELECT kind, COUNT(*) AS n FROM place_rejections WHERE at >= ? GROUP BY kind "
+                         "ORDER BY n DESC, kind", (since,))
+        return {r["kind"]: r["n"] for r in rows}
 
     def release_topic(self, key: str) -> None:
         """Un-claim a topic (e.g. a listed place skipped only because a check could not run) so a later run

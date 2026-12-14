@@ -287,12 +287,14 @@ def place_label(place: str) -> str:
     return " ".join(words[:2]).upper()
 
 
-def place_title(text: str, place: str, fallback: str = "") -> str:
+def place_title(text: str, place: str, fallback: str = "", alternates=()) -> str:
     """'How did one of history's richest cities vanish in months? #shorts' - the curiosity headline itself.
     Week 2: the old 'HAMPI: <fact>' label format read as a dry date statement and lost views, so no label is
     put in front any more (a 'PLACE: ' the writer added anyway is taken off; the name may stay where it reads
     naturally). A year that got through is never published: the on-screen hook stands in, or the year is cut.
-    A headline too long to fit gives way to ``fallback`` (the short hook) rather than being cut mid-sentence."""
+    A headline too long to fit gives way to the next claim-checked candidates (``alternates``, best first) - each
+    tried on its own, then with " | Place" - and only then to ``fallback`` (the short hook), rather than being cut
+    mid-sentence (Dec 12: a 66-character headline gave way to "Mixed Russian-Uzbek interiors")."""
     budget = TITLE_MAX - len(" #shorts")
 
     def clean(h: str) -> str:
@@ -301,21 +303,33 @@ def place_title(text: str, place: str, fallback: str = "") -> str:
         return h[:1].upper() + h[1:]
 
     hook, alt = clean(text), clean(fallback)
+    alts = [clean(a) for a in alternates or () if a]
     # Week 4: "Mosque survived centuries? #shorts" and "Mosque's minaret after pilgrimage #shorts" went out with no
     # place name. The claim-checked title had a year in it ("10th-century", "17th-Century"), and this function then
     # swapped in the short on-screen hook - which names nothing - or cut the title to fit. The headline is now
     # chosen from ordered candidates, and the first that stands alone AND names the place (or a person) wins;
     # if none does, the best one gets the place put on the end.
     stripped = strip_years(hook) if YEAR_RE.search(hook) else hook
-    candidates = [c for c in dict.fromkeys([stripped, hook if not YEAR_RE.search(hook) else "", alt]) if c]
+    claimed = [c for c in dict.fromkeys([stripped, hook if not YEAR_RE.search(hook) else ""]
+                                        + [strip_years(a) if YEAR_RE.search(a) else a for a in alts]) if c]
+    candidates = [c for c in dict.fromkeys(claimed + ([alt] if alt else [])) if c]
     candidates = [c for c in candidates if not YEAR_RE.search(c)] or [stripped]
+    claimed = [c for c in claimed if c in candidates] or candidates[:1]
     names = name_tokens(place)
     name = re.split(r"[,(]", place or "")[0].strip()
 
     def fits(c: str) -> str:
         return c if len(c) <= budget else ""
 
-    for c in candidates:
+    for c in claimed:                                              # the claim-checked headlines first ...
+        c = fits(c)
+        if c and not detached_reason(c) and not names_reason(c, names):
+            return f"{c} #shorts"
+    if alts and name:                                              # ... then each with the place put beside it ...
+        for c in claimed:
+            if c and not detached_reason(c) and len(c) + 3 + len(name) <= budget and names_reason(c, names):
+                return f"{c} | {name} #shorts"
+    for c in candidates:                                           # ... and only then the short hook
         c = fits(c)
         if c and not detached_reason(c) and not names_reason(c, names):
             return f"{c} #shorts"
@@ -376,7 +390,7 @@ def final_title(script: Script, settings: Settings | None = None, text: str | No
         return truncate_words(t, 100)  # a 16:9 video is not a Short
     if place:
         return place_title(t, place, fallback=script.hook_text.title() if script.hook_text.isupper()
-                           else script.hook_text)
+                           else script.hook_text, alternates=script.title_alternates if text is None else ())
     # Keep the base title under 60 even after a fact-check rewrite (which runs after the writer's own cap),
     # before the " #shorts" tag is appended.
     t = truncate_words(t, 60)
@@ -850,6 +864,7 @@ class Studio:
                     raise SkipTopic(f"not a hidden natural/historic place: {reason}")
                 reason = topics.economic_article_reason(pick.source_text)
                 if reason:
+                    topics.log_rejection(self.history, pick.subject, "economic statistics", reason, pick.source)
                     raise SkipTopic(f"not a story place: {reason}")
             # Place-locked channels are story-driven: the AI-illustrated "history" format only when the article
             # records real pre-1900 history; otherwise a present-day "place" story with real photos only.

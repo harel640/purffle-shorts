@@ -240,15 +240,33 @@ def economic_article_reason(article: str) -> str:
     return ""
 
 
+def story_place_check(subject: str, article: str) -> tuple[str, str]:
+    """(kind, reason) of the first Scout place filter a place fails, or ("", ""). The kinds are what the weekly
+    count is keyed by: modern attraction, thin article, no real history, economic statistics."""
+    r = modern_attraction_reason(subject, article)
+    if r:
+        return "modern attraction", r
+    if len(article or "") < MIN_ARTICLE_CHARS:
+        return "thin article", f"article too thin to support a story ({len(article or ''):,} characters, under {MIN_ARTICLE_CHARS:,})"
+    if not has_real_history(article):
+        return "no real history", "no real pre-1900 history in the article"
+    r = economic_article_reason(article)
+    return ("economic statistics", r) if r else ("", "")
+
+
 def story_place_reason(subject: str, article: str) -> str:
     """The Scout's place filters, applied to a place the Maker's own LLM proposed (the niche fallback): why it
-    cannot carry a story, or "". Modern attraction, article too thin, no real pre-1900 history, or a modern
-    city's economic statistics."""
-    return (modern_attraction_reason(subject, article)
-            or (f"article too thin to support a story ({len(article):,} characters, under {MIN_ARTICLE_CHARS:,})"
-                if len(article or "") < MIN_ARTICLE_CHARS else "")
-            or ("no real pre-1900 history in the article" if not has_real_history(article) else "")
-            or economic_article_reason(article))
+    cannot carry a story, or ""."""
+    return story_place_check(subject, article)[1]
+
+
+def log_rejection(history, place: str, kind: str, reason: str, source: str) -> None:
+    """Log (and count, for list-status) a place a story filter turned away. Never raises."""
+    log.info("FILTER REJECT [%s] %s: %s (%s)", kind, place, reason, source)
+    try:
+        history.note_rejection(place, kind, reason, source)
+    except Exception as e:  # noqa: BLE001 - a counter must never stop a run
+        log.debug("rejection not counted: %s", e)
 
 
 _OLD_CENTURY_RE = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)[- ]century\b", re.I)
@@ -446,9 +464,10 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
                 page = article_page(title, lang, max_chars=5000)
                 if not page:
                     why = "no such Wikipedia article"
-                elif story_place_reason(list_subject(place, region, country), page["text"]):
-                    why = "fails the Scout's filters: " + story_place_reason(list_subject(place, region, country),
-                                                                              page["text"])
+                elif story_place_check(list_subject(place, region, country), page["text"])[0]:
+                    kind, reason = story_place_check(list_subject(place, region, country), page["text"])
+                    log_rejection(history, label, kind, reason, "niche")
+                    why = "fails the Scout's filters: " + reason
                 else:
                     made = history.place_recently_made(wiki_page=page["title"], lat=page["lat"], lon=page["lon"],
                                                        place=place, country=country)
