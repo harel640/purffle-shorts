@@ -81,9 +81,15 @@ def _pages(monkeypatch, pages):
     monkeypatch.setattr(T, "article_page", lambda title, lang="en", max_chars=5000, strict=False: pages.get(title))
 
 
-PAGES = {"Hampi": {"title": "Hampi", "lat": 15.335, "lon": 76.462, "text": "", "url": ""},
-         "Pulga": {"title": "Pulga", "lat": 32.0, "lon": 77.3, "text": "", "url": ""},
-         "Nisa": {"title": "Nisa, Turkmenistan", "lat": 37.9, "lon": 58.2, "text": "", "url": ""}}
+STORY = ("The fortress was besieged in 1565 and its kingdom fell after a dynasty of rulers lost the war. " * 60)
+
+
+def _page(title, lat, lon):
+    return {"title": title, "lat": lat, "lon": lon, "text": STORY, "url": ""}      # a real, storied article
+
+
+PAGES = {"Hampi": _page("Hampi", 15.335, 76.462), "Pulga": _page("Pulga", 32.0, 77.3),
+         "Nisa": _page("Nisa, Turkmenistan", 37.9, 58.2)}
 
 
 def test_a_place_made_in_the_last_90_days_is_rejected_before_any_script(tmp_path, monkeypatch, caplog):

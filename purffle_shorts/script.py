@@ -767,6 +767,29 @@ def detached_reason(text: str) -> str:
     return f"starts with {m.group(0).strip(' ,.-').lower()!r}, a fragment that needs the sentence before it" if m else ""
 
 
+_DEMONYM_SUFFIX_RE = re.compile(r"(?:ish|ese|ian|ans?|ic|i)$", re.I)
+_ETHNONYMS = {"uzbek", "tajik", "kazakh", "kyrgyz", "turkmen", "mongol", "thai", "khmer", "lao", "hmong", "tamil",
+              "bengali", "punjabi", "pashtun", "uighur", "uyghur", "han", "manchu", "malay", "javanese", "balinese",
+              "tibetan", "persian", "arab", "turkic", "perso", "turkish", "mughal", "sino", "indo", "afghan", "sikh", "hindu",
+              "buddhist", "muslim", "russian", "chinese", "japanese", "korean", "indian", "burmese", "nepali",
+              "sinhalese", "dutch", "portuguese", "spanish", "french", "british", "english", "german", "ottoman",
+              "timurid", "tatar", "kurdish", "pakistani", "vietnamese", "filipino", "cham", "shan", "karen"}
+
+
+def _is_demonym_compound(word: str) -> bool:
+    """"Russian-Uzbek", "Indo-Islamic", "Sino-Tibetan": a hyphenated adjective of peoples, not a person's
+    double-barrelled surname (Dec 12: it counted as a person, so "Mixed Russian-Uzbek interiors" 'named a person'
+    and went out as the whole title, with no place name)."""
+    parts = [p.lower() for p in word.split("-") if p]
+    return len(parts) >= 2 and all(p in _ETHNONYMS or bool(_DEMONYM_SUFFIX_RE.search(p)) for p in parts)
+
+
+def _is_demonym(word: str) -> bool:
+    """A people's adjective ("Russian", "Uzbek", "Scottish") or a hyphenated compound of them: not a name."""
+    w = word.lower().strip("-")
+    return w in _ETHNONYMS or bool(re.search(r"(?:ish|ese|ian|ans?)$", w)) or _is_demonym_compound(word)
+
+
 def names_a_person(text: str) -> bool:
     """True when ``text`` names a person: two capitalised words in a row ("Ngawang Namgyal", "King Rama"), a
     capitalised word after the first ("... Kellie-Smith ..."), or a hyphenated surname. The first word of a
@@ -778,11 +801,11 @@ def names_a_person(text: str) -> bool:
     first = toks[0].strip("\"'“”‘’") if toks else ""
     if re.search(r"\b[A-Z][a-z][\w'’-]*\s+(?:(?:de|van|von|bin|ibn|al-|of)\s+)?[A-Z][a-z][\w'’-]*", text or ""):
         pair = re.findall(r"\b[A-Z][a-z][\w'’-]*\s+(?:(?:de|van|von|bin|ibn|al-|of)\s+)?[A-Z][a-z][\w'’-]*", text)
-        if any(p.split()[0].lower() not in _NOT_A_NAME for p in pair):
+        if any(p.split()[0].lower() not in _NOT_A_NAME and not _is_demonym(p.split()[-1]) for p in pair):
             return True
     for w in words:
         if (w == first or w.lower() in _NOT_A_NAME or not re.fullmatch(r"[A-Z][a-z][\w'’-]*", w)
-                or re.search(r"(?:ish|ese|ian|ans?)$", w)):
+                or re.search(r"(?:ish|ese|ian|ans?)$", w) or _is_demonym_compound(w)):
             continue
         if re.fullmatch(r"[A-Z][a-z]+-[A-Z][a-z]+", w) or text.find(w) > 0:
             return True
@@ -878,6 +901,20 @@ def standalone_rewrite(sentence: str, place: str) -> str:
     return s[:1].upper() + s[1:]
 
 
+# Dec 12-14: "Puning's GDP Reached 61.358 Billion RMB" went out as a headline. Economic and statistical facts are
+# not a story: no GDP, billions, percentages, revenue or populations as the headline.
+_ECONOMIC_RE = re.compile(
+    r"\bGDP\b|gross domestic|\bbillions?\b|\btrillions?\b|\d\s?%|\bper ?cent\b|\bpercent(?:age)?\b|\brevenues?\b|"
+    r"\bper capita\b|\bRMB\b|\byuan\b|[$€£¥₹]\s?\d|\b(?:population|economy|economic output|exports?|imports?|"
+    r"unemployment|inflation|tax(?:es)? revenue|market share)\b", re.I)
+
+
+def economic_reason(text: str) -> str:
+    """Why a headline is an economic or statistical fact (GDP, billions, a percentage, a population), or ""."""
+    m = _ECONOMIC_RE.search(text or "")
+    return f"an economic or statistical fact ({m.group(0)!r}) is not a story" if m else ""
+
+
 def headline_score(text: str, names=None) -> float:
     """How strong a headline is, for ranking candidates: a concrete dramatic event (disaster, war, betrayal,
     rescue, disappearance) first, a named person only when paired with such an event, human stakes third;
@@ -896,7 +933,7 @@ def headline_score(text: str, names=None) -> float:
         score -= 1.5
     if names and starts_with_person(text, names):
         score -= 4.0
-    if _DRY_RE.search(text) or DESIGNATION_RE.search(text):
+    if _DRY_RE.search(text) or DESIGNATION_RE.search(text) or _ECONOMIC_RE.search(text):
         score -= 6.0
     return score
 
@@ -919,6 +956,9 @@ def vague_hook_reason(text: str, kind: str = "title", names=None) -> str:
     m = _VAGUE_RE.search(text)
     if m:
         return f"vague word {m.group(0)!r}"
+    econ = economic_reason(text)
+    if econ:
+        return econ
     if kind in ("title", "hook_text"):
         y = YEAR_RE.search(text)
         if y:
