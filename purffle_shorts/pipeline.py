@@ -848,6 +848,9 @@ class Studio:
                 reason = topics.modern_attraction_reason(pick.subject, pick.source_text)
                 if reason:
                     raise SkipTopic(f"not a hidden natural/historic place: {reason}")
+                reason = topics.economic_article_reason(pick.source_text)
+                if reason:
+                    raise SkipTopic(f"not a story place: {reason}")
             # Place-locked channels are story-driven: the AI-illustrated "history" format only when the article
             # records real pre-1900 history; otherwise a present-day "place" story with real photos only.
             if not style and s.style not in STYLES and place_locked_channel:

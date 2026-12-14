@@ -221,6 +221,36 @@ def modern_attraction_reason(subject: str, article: str = "") -> str:
     return ""
 
 
+MIN_ARTICLE_CHARS = 4000        # the Scout's floor: a thinner article cannot support a story
+# Dec 12-14: "Puning's GDP Reached 61.358 Billion RMB" - the article for a modern city is mostly statistics.
+_ECONOMIC_ARTICLE_RE = re.compile(
+    r"\bGDP\b|gross domestic product|per capita|\bbillion\b|\bRMB\b|\byuan\b|annual (?:revenue|output)|"
+    r"registered capital|\bper cent\b", re.I)
+_ADMIN_LEAD_RE = re.compile(
+    r"\b(?:is|was) an? (?:[\w'-]+[ -]){0,4}?(?:city|town|county|district|municipality|prefecture|township|suburb)\b",
+    re.I)
+
+
+def economic_article_reason(article: str) -> str:
+    """Why an article is a modern city or district's statistics rather than a place's story: its lead defines it as
+    a city/county/district AND the text is full of GDP, billions and per-capita figures. "" otherwise."""
+    hits = {m.group(0).lower() for m in _ECONOMIC_ARTICLE_RE.finditer(article or "")}
+    if len(hits) >= 2 and _ADMIN_LEAD_RE.search((article or "")[:_LEAD_CHARS]):
+        return f"a modern city/district article, mostly economic statistics ({', '.join(sorted(hits)[:3])})"
+    return ""
+
+
+def story_place_reason(subject: str, article: str) -> str:
+    """The Scout's place filters, applied to a place the Maker's own LLM proposed (the niche fallback): why it
+    cannot carry a story, or "". Modern attraction, article too thin, no real pre-1900 history, or a modern
+    city's economic statistics."""
+    return (modern_attraction_reason(subject, article)
+            or (f"article too thin to support a story ({len(article):,} characters, under {MIN_ARTICLE_CHARS:,})"
+                if len(article or "") < MIN_ARTICLE_CHARS else "")
+            or ("no real pre-1900 history in the article" if not has_real_history(article) else "")
+            or economic_article_reason(article))
+
+
 _OLD_CENTURY_RE = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)[- ]century\b", re.I)
 _BCE_RE = re.compile(r"\b(?:BCE?|B\.C\.?E?\.?)\b")
 _OLD_ERA_RE = re.compile(
@@ -413,9 +443,12 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
             elif country and country in held and not settings.relax_pacing:
                 why = f"{country} is held by country pacing"
             else:
-                page = article_page(title, lang, max_chars=200)
+                page = article_page(title, lang, max_chars=5000)
                 if not page:
                     why = "no such Wikipedia article"
+                elif story_place_reason(list_subject(place, region, country), page["text"]):
+                    why = "fails the Scout's filters: " + story_place_reason(list_subject(place, region, country),
+                                                                              page["text"])
                 else:
                     made = history.place_recently_made(wiki_page=page["title"], lat=page["lat"], lon=page["lon"],
                                                        place=place, country=country)
@@ -432,7 +465,8 @@ def niche_place(llm, settings: Settings, history: History, niche: str, *, n: int
             avoid_names.append(label)
             log.info("Niche place: %s rejected before the script - %s", label, why)
     raise SkipTopic("every place proposed for the niche was already made in the last "
-                    f"{PLACE_REUSE_DAYS} days or is held by country pacing: " + "; ".join(rejected[:8]))
+                    f"{PLACE_REUSE_DAYS} days, is held by country pacing or fails the story filters: "
+                    + "; ".join(rejected[:8]))
 
 
 def from_list(settings: Settings, history: History) -> Topic | None:
