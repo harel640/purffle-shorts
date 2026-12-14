@@ -164,6 +164,7 @@ class Script:
     score: int | None = None           # Script Doctor retention score (0-100) of this exact script
     review: list[str] = field(default_factory=list)  # what the Script Doctor found
     rubric: dict[str, int] = field(default_factory=dict)  # the sub-scores behind ``score`` (0-10 each)
+    title_alternates: list[str] = field(default_factory=list)  # the other claim-checked titles, best first
 
     @property
     def narration(self) -> str:

@@ -333,8 +333,14 @@ def cmd_list_status(args, s: Settings) -> int:
     from . import topics
     from .history import History
     st = topics.list_status(s, History(s.data_path / "history.db"))
+    try:
+        rej = History(s.data_path / "history.db").rejection_counts(7)
+    except Exception:  # noqa: BLE001
+        rej = {}
+    rejected = ",".join(f"{k.replace(' ', '_')}:{n}" for k, n in rej.items()) or "-"
     print(f"LIST usable={st['usable']} waiting={st['waiting']} used={st['used']} recent={st['recent']} "
-          f"total={st['total']} generated={st['generated'] or '-'}" + (f" why={st['why']}" if st["why"] else ""))
+          f"total={st['total']} generated={st['generated'] or '-'} rejected7d={rejected}"
+          + (f" why={st['why']}" if st["why"] else ""))
     return 0
 
 
