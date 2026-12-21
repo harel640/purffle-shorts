@@ -916,6 +916,40 @@ def economic_reason(text: str) -> str:
     return f"an economic or statistical fact ({m.group(0)!r}) is not a story" if m else ""
 
 
+PLACE_FIRST_CHARS = 40
+PLACE_FIRST_BONUS = 4.0           # more than a named person paired with an event (2.5)
+
+
+def place_first(text: str, names) -> bool:
+    """True when the place's name (one of its distinctive words ``names``) appears in the first 40 characters."""
+    head = {re.sub(r"['’]s?$", "", w.lower()) for w in re.findall(r"[A-Za-z][A-Za-z'’-]+", (text or "")[:PLACE_FIRST_CHARS])}
+    return bool(head & {n.lower() for n in (names or ())})
+
+
+CLOSING_MAX_SECONDS = 3.0
+
+
+def add_closing(script: Script, line: str) -> Script:
+    """A place story ends on the fixed ``line`` ("Follow for a hidden place in Asia every day."): appended to the
+    LAST scene's narration, so it is voiced, captioned and keeps that scene's picture. Only story styles, only
+    once. Added after the claim check (which would drop it as not factual)."""
+    if not line or script.style not in STORY_STYLES or not script.scenes:
+        return script
+    last = script.scenes[-1]
+    if last.narration.rstrip().endswith(line):
+        return script
+    return replace(script, scenes=[*script.scenes[:-1], replace(last, narration=f"{last.narration.rstrip()} {line}")])
+
+
+def strip_closing(script: Script, line: str) -> Script:
+    """``script`` without the closing line (so a length rewrite and the claim check never see it)."""
+    if not line or not script.scenes or not script.scenes[-1].narration.rstrip().endswith(line):
+        return script
+    last = script.scenes[-1]
+    text = last.narration.rstrip()[: -len(line)].rstrip()
+    return replace(script, scenes=[*script.scenes[:-1], replace(last, narration=text)])
+
+
 def headline_score(text: str, names=None) -> float:
     """How strong a headline is, for ranking candidates: a concrete dramatic event (disaster, war, betrayal,
     rescue, disappearance) first, a named person only when paired with such an event, human stakes third;
@@ -934,6 +968,8 @@ def headline_score(text: str, names=None) -> float:
         score -= 1.5
     if names and starts_with_person(text, names):
         score -= 4.0
+    if names and place_first(text, names):
+        score += PLACE_FIRST_BONUS      # week 6: the top videos open with the place; the weak ones with a person
     if _DRY_RE.search(text) or DESIGNATION_RE.search(text) or _ECONOMIC_RE.search(text):
         score -= 6.0
     return score

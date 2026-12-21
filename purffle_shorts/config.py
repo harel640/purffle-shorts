@@ -194,6 +194,9 @@ class Settings:
     hook_overlay: bool = True
     watermark: str = ""               # blank = channel name; "none" = off
     end_cta: str = "Follow for more!"
+    # Week 6: subscribers are the bottleneck (+6 in 28 days). A place Short (English) ends on this fixed line,
+    # voiced and shown on screen. Set CLOSING_LINE= (empty) to turn it off.
+    closing_line: str = "Follow for a hidden place in Asia every day."
     caption_style: str = "bold"       # bold|boxed|neon|clean|karaoke|minimal
     caption_position: str = "center"  # upper|center|lower
     caption_font: str = ""
@@ -392,6 +395,7 @@ class Settings:
             hook_overlay=_bool(_env("HOOK_OVERLAY", "true")),
             watermark=_env("WATERMARK"),
             end_cta=os.getenv("END_CTA", d.end_cta).strip(),  # set END_CTA= (empty) to disable
+            closing_line=os.getenv("CLOSING_LINE", d.closing_line).strip(),
             caption_style=_env("CAPTION_STYLE", d.caption_style).lower(),
             caption_position=_env("CAPTION_POSITION", d.caption_position).lower(),
             caption_font=_env("CAPTION_FONT"),

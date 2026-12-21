@@ -39,7 +39,11 @@ from .script import (
     MULTI_SPEAKER,
     STORY_STYLES,
     STYLES,
+    CLOSING_MAX_SECONDS,
     Script,
+    add_closing,
+    strip_closing,
+    place_first,
     YEAR_RE,
     ensure_concrete_hook,
     ensure_one_event,
@@ -272,6 +276,23 @@ def ai_scene_flags(scenes, modern: list[bool], style: str) -> list[bool]:
                            for sc, m in zip(scenes, modern)])
 
 
+def closing_for(s: Settings, script: Script) -> str:
+    """The fixed closing line for this video: English place/history stories only (translated copies reuse the
+    footage and their own voice), "" when turned off."""
+    if script.style not in STORY_STYLES or not s.vertical or s.language.split("-")[0] != "en":
+        return ""
+    return s.closing_line
+
+
+def closing_seconds(speech, line: str) -> float:
+    """How long the closing line is spoken: from its first word to its last, by the measured word times."""
+    n = len(line.split()) if line else 0
+    words = getattr(speech, "words", None) or []
+    if not n or len(words) < n:
+        return 0.0
+    return round(words[-1].end - words[-n].start, 2)
+
+
 TITLE_MAX = 68           # a place Short's whole title: a headline of up to 60 characters + " #shorts"
 # Generic trailing words dropped from a place name for the title ("Gunung Mulu National Park" -> "GUNUNG MULU").
 _LABEL_DROP = {"national", "park", "parks", "wildlife", "nature", "reserve", "sanctuary", "protected", "area",
@@ -321,7 +342,11 @@ def place_title(text: str, place: str, fallback: str = "", alternates=()) -> str
     def fits(c: str) -> str:
         return c if len(c) <= budget else ""
 
-    for c in claimed:                                              # the claim-checked headlines first ...
+    for c in claimed:                                              # the claim-checked headlines first: the one that
+        c = fits(c)                                                # opens with the place (week 6) wins ...
+        if c and not detached_reason(c) and not names_reason(c, names) and place_first(c, names):
+            return f"{c} #shorts"
+    for c in claimed:
         c = fits(c)
         if c and not detached_reason(c) and not names_reason(c, names):
             return f"{c} #shorts"
@@ -752,8 +777,10 @@ class Studio:
         lo, hi = HISTORY_RANGE
         if lo <= total <= hi:
             return script, speech, total
+        closing = closing_for(s, script)
+        script = strip_closing(script, closing)          # the rewrite and the claim check never see the closing line
         source = (pick.source_full or pick.source_text) if pick is not None else ""
-        fixed = (fit_story_length(self.llm, script, total, lo, hi,
+        fixed = (fit_story_length(self.llm, script, total - closing_seconds(speech, closing), lo, hi,
                                   source=factcheck.story_source(source, WRITER_SOURCE_CHARS))
                  if self.llm is not None else None)
         if fixed is not None:
@@ -764,11 +791,14 @@ class Studio:
                 script = self._claim_check(script, pick, kinds=("narration",),
                                            known=factcheck.accepted(pick.claim_reports))
                 self._save_claims(folder, pick)
+            script = add_closing(script, closing)
             (folder / "script.json").write_text(json.dumps(script.to_dict(), indent=2, ensure_ascii=False),
                                                 encoding="utf-8")
             speech = self._speak(script, work, s)
             total = round(speech.duration + END_PAD, 3)
             log.info("Voice-over after the length rewrite: %.1fs", total)
+        else:
+            script = add_closing(script, closing)
         if not lo <= total <= hi:
             raise SkipTopic(f"video would run {total:.1f}s, outside {lo}-{hi}s after one rewrite",
                             short=total < lo)
@@ -1096,8 +1126,15 @@ class Studio:
                 if why:
                     raise SkipTopic(f"not a hidden natural/historic place: {why} (the video resolved to {place})")
             self._step("voice", f"{s.tts_engine} voice")
+            closing = closing_for(s, script)
+            script = add_closing(script, closing)         # voiced with the last scene, after the claim check
             speech = self._speak(script, work, s)
             total = round(speech.duration + END_PAD, 3)
+            took = closing_seconds(speech, closing)
+            if closing:
+                log.info("Closing line: %.1fs of %.1fs", took, total)
+                if took > CLOSING_MAX_SECONDS:
+                    log.warning("The closing line took %.1fs, over %gs", took, CLOSING_MAX_SECONDS)
             if script.style in STORY_STYLES and not s.offline and media_map is None:
                 script, speech, total = self._length_gate(script, speech, total, work, folder, s, pick)
             chat = script.style == "chat"
@@ -1197,7 +1234,8 @@ class Studio:
                 if sc.emoji and not chat and not (card and k == 0):
                     emoji.append((tm.start + 0.05, min(tm.end, tm.start + 1.65), sc.emoji))
             # Story videos (history/place) end on a calm payoff, so no "Follow for more!" end-card is burned in.
-            ov = replace(s, end_cta="") if script.style in STORY_STYLES else s
+            # ... except the fixed closing line, shown over its last seconds as it is spoken.
+            ov = (replace(s, end_cta=closing_for(s, script)) if script.style in STORY_STYLES else s)
             plan = build_overlays(ov, on_screen, total, script.hook_text, work, labels=labels, chat=messages,
                                   contact=script.speaker_name("A"), card=card, card_until=card_until,
                                   emphasis={k for sc in script.scenes for k in sc.emphasis}, emoji=emoji)
