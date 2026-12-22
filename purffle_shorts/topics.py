@@ -221,6 +221,7 @@ def modern_attraction_reason(subject: str, article: str = "") -> str:
     return ""
 
 
+_WAR_LEAD_CHARS = 1200
 MIN_ARTICLE_CHARS = 4000        # the Scout's floor: a thinner article cannot support a story
 # Dec 12-14: "Puning's GDP Reached 61.358 Billion RMB" - the article for a modern city is mostly statistics.
 _ECONOMIC_ARTICLE_RE = re.compile(
@@ -240,6 +241,48 @@ def economic_article_reason(article: str) -> str:
     return ""
 
 
+# Dec 22: Corregidor and Dien Bien Phu are articles about a 20th-century battle; the channel tells the deep past.
+_WAR_WORD_RE = re.compile(
+    r"\b(wars?|battles?|sieges?|invasions?|invaded|offensives?|bombard\w*|bombed|surrender\w*|garrison|troops|"
+    r"occupation|occupied|captured|assault\w*|campaign|liberat\w*|massacre\w*|guerrilla|retreat\w*)\b", re.I)
+_MODERN_WAR_RE = re.compile(
+    r"World War|WWII|WW2|Second World|First World|Pacific War|Vietnam War|Indochina War|Korean War|Viet Minh|"
+    r"Japanese (?:forces|invasion|occupation|troops)|Pearl Harbor|Philippine.American War|Spanish.American War|"
+    r"Cold War|Khmer Rouge|Civil War", re.I)
+_YEAR_RE = re.compile(r"\b(1[89]\d\d|20\d\d)\b")
+_OLD_CUE_RE = re.compile(
+    r"\b(?:in|since|by|around|about|circa|c\.|from|until|AD)\s+(\d{3,4})\b|\b(\d{1,2})(?:st|nd|rd|th)[- ]century|"
+    r"\b(ancient|medieval|dynast\w+|empire|sultanate)\b", re.I)
+
+
+def _old_cue(text: str) -> bool:
+    for m in _OLD_CUE_RE.finditer(text):
+        if m.group(1) and int(m.group(1)) >= 1900:
+            continue
+        if m.group(2) and int(m.group(2)) >= 20:
+            continue
+        return True
+    return False
+
+
+def war_article_reason(article: str) -> str:
+    """Why an article is mainly about a 20th-century battle or war (Corregidor, Dien Bien Phu), or "". Pure text,
+    no LLM: the lead names a post-1900 war with no older history beside it, and at least two sentences tell
+    it; or the article tells it far more often than any older history. Places with a WWII chapter among centuries
+    of older history (Fort Santiago) pass."""
+    article = article or ""
+    lead = article[:_WAR_LEAD_CHARS]
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+|\n", article) if x.strip()]
+    modern = sum(1 for x in sentences if _WAR_WORD_RE.search(x)
+                 and (_MODERN_WAR_RE.search(x) or any(int(y) >= 1900 for y in _YEAR_RE.findall(x))))
+    old = sum(1 for x in sentences if _old_cue(x))
+    signal = bool(_MODERN_WAR_RE.search(lead)) or (
+        bool(_WAR_WORD_RE.search(lead)) and any(int(y) >= 1900 for y in _YEAR_RE.findall(lead)))
+    if (signal and not _old_cue(lead) and modern >= 2) or (modern >= 5 and modern > old):
+        return f"an article mainly about a 20th-century battle or war ({modern} sentences tell it, {old} older history)"
+    return ""
+
+
 def story_place_check(subject: str, article: str) -> tuple[str, str]:
     """(kind, reason) of the first Scout place filter a place fails, or ("", ""). The kinds are what the weekly
     count is keyed by: modern attraction, thin article, no real history, economic statistics."""
@@ -251,7 +294,10 @@ def story_place_check(subject: str, article: str) -> tuple[str, str]:
     if not has_real_history(article):
         return "no real history", "no real pre-1900 history in the article"
     r = economic_article_reason(article)
-    return ("economic statistics", r) if r else ("", "")
+    if r:
+        return "economic statistics", r
+    r = war_article_reason(article)
+    return ("modern war", r) if r else ("", "")
 
 
 def story_place_reason(subject: str, article: str) -> str:

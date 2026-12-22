@@ -49,6 +49,7 @@ from .script import (
     ensure_one_event,
     fit_story_length,
     load_script,
+    heal_headline,
     recent_violence_reason,
     split_scenes,
     word_count,
@@ -946,7 +947,14 @@ class Studio:
                 # passage of the article. Unsupported sentences are removed; fail closed.
                 script = self._claim_check(script, pick, title_len=60)
             if script.style in STORY_STYLES:
-                why = recent_violence_reason(script, pick.source_full or pick.source_text)   # no recent tragedies
+                article = pick.source_full or pick.source_text
+                why = recent_violence_reason(script, article)           # no recent tragedies
+                if why:
+                    healed = heal_headline(script, article)             # only the title/hook? take the next headline
+                    if healed is not script:
+                        log.info("Violence check: only the title/hook tripped it (%s); using %r / %r instead",
+                                 redact(why)[:90], healed.title, healed.hook_text)
+                        script, why = healed, ""
                 if why:
                     raise SkipTopic(f"topic centred on {why}")
             if claim_checked and not user_chose_topic:
