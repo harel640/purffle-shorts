@@ -354,6 +354,10 @@ def build_prompt(subject: str, style: str, settings: Settings, avoid: list[str],
             "\"octopus underwater\", \"old library books\"). No abstract words.\n"
             "- image_prompt: one vivid English sentence for an AI image of that scene, no text or letters in the image.\n"
             "- historical: always false for this format.\n")
+    history_rule = ("- Build the story from the place's history before 1900. Leave out wars, battles, killings and "
+                    "deaths from 1900 on (the world wars, colonial-era and modern conflicts), even if the article "
+                    "tells them; if the place is known mostly for one, tell an older story from the article.\n"
+                    if story else "")
     title_rule = ("- title: max 60 characters, a curiosity question or contrast; the place's name may appear "
                   "naturally but never as a \"PLACE: fact\" label. No hashtags, no quotes."
                   if place_title else
@@ -402,7 +406,7 @@ Language: {lang} for narration, title, hook_text, cast and description. search_q
 - Total narration about {words} words (~{eff} seconds spoken), split into about {n_scenes} scenes.
 {length_rule}{_format_rules(style)}- Scene 1 is the hook: {hook_rule} Never "In this video", never a greeting.
 - Every line earns its place: concrete details, numbers, names. Only well-established facts; no made-up statistics.
-{ending}- Narration is spoken by a voice: no emojis, hashtags, labels, brackets or stage directions.
+{history_rule}{ending}- Narration is spoken by a voice: no emojis, hashtags, labels, brackets or stage directions.
 {visual_rules}- emphasis: the 1-2 words of that scene's narration that carry it (a number, a name, the surprising word), copied exactly as written there. They are highlighted on screen; use [] when nothing stands out.
 - emoji: ONE emoji that fits that scene, popped up on screen above the captions (e.g. 🐙 for an octopus, 🤯 for a twist), or "" when none fits. Never put emoji in the narration.
 {title_rule}
@@ -1326,6 +1330,33 @@ def recent_violence_reason(script: Script, article: str = "") -> str:
         why = "the script around it is dated 1900 or later" if ctx == "recent" else "nothing dates it"
         return f"violence or deaths not shown to be old history: {v.group(0)!r} in \"{sentence.strip()[:80]}\" ({why})"
     return ""
+
+
+def heal_headline(script: Script, article: str = "") -> Script:
+    """The violence check found something in the script. When ONLY the title and/or hook carry it - the narration
+    alone is clean - swap in the next claim-checked title (``title_alternates``) that is clean, and a hook made from
+    the clean title, instead of skipping the place. Returns the script unchanged when the narration itself is the
+    problem or no clean headline exists (the caller then skips as before)."""
+    if not recent_violence_reason(script, article):
+        return script
+    if recent_violence_reason(replace(script, title="", hook_text=""), article):
+        return script                                    # the narration tells it: a real skip
+    candidates = [script.title, *script.title_alternates]
+    clean = [t for t in dict.fromkeys(candidates) if t and not recent_violence_reason(
+        replace(script, title=t, hook_text=""), article)]
+    if not clean:
+        return script
+    title = clean[0]
+    hook = script.hook_text
+    if recent_violence_reason(replace(script, title=title, hook_text=hook), article):
+        hook = truncate_words(title, 48)
+        for t in clean:                                  # a different clean headline reads better as the hook
+            if t != title and len(t) <= 48:
+                hook = t
+                break
+    healed = replace(script, title=title, hook_text=hook,
+                     title_alternates=[t for t in clean if t != title])
+    return healed if not recent_violence_reason(healed, article) else script
 
 
 # --------------------------------------------------------------------------------------------------
