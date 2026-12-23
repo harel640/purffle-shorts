@@ -1,12 +1,12 @@
 """A quiet ambient bed matching the place - temple chimes, water, sea, forest or wind - mixed under the voice
 and ducked whenever it speaks (render.mix_audio).
 
-The recordings are CC0 / public domain, from Wikimedia Commons; the Dockerfile downloads them and checks their
-SHA-256 (a file that changed upstream fails the build):
+The recordings are CC0 / public domain, from Wikimedia Commons. They are stored in the repo (assets/ambience, with
+SOURCES.md and SHA256SUMS) and the Dockerfile copies them in and checks their SHA-256:
 
 * temple  "Windglockenspiel.Koshi.ogg" - Koshi wind chimes, by Membeth (CC0)
 * stream  "433589 jackthemurray stream-river-water-up-close.wav" - a soft stream, by jackthemurray (CC0)
-* sea     (none for now: the Commons file was deleted on 2026-12-02, so beach places get the synthesised wind)
+* sea     "Waves.ogg" - waves on a lake shore, by Dsw4 ({{PD-self}}, public domain)
 * forest  "20090610 0 ambience.ogg" - forest ambience, by nille (public domain)
 
 Wind (deserts, mountains, ruins - and the default) is synthesised from brown noise with slow gusts, like the
@@ -26,6 +26,7 @@ AMBIENCE_DIR = "/opt/ambience"
 FILES = {
     "temple": ("temple.ogg", -29.5),
     "stream": ("stream.wav", -53.9),
+    "sea": ("sea.ogg", -24.7),          # the first 60 s of the pinned file (LRA 8 LU)
     "forest": ("forest.ogg", -23.0),
 }
 WIND_LUFS = -26.5         # measured on the synthesised wind (60 s, seed 7)
