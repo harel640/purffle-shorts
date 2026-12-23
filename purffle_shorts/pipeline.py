@@ -25,7 +25,7 @@ from .config import Settings
 # Place de-duplication lives in history.py (no heavy imports) so other tools can apply the same rule.
 from .history import PLACE_REUSE_DAYS, History, now_iso, place_recently_used  # noqa: F401 (re-exported)
 from .llm import LLM, LLMConfigError, LLMError
-from . import factcheck, safety
+from . import factcheck, geo, safety
 from .media import MediaItem, NeuronBudget, SkipTopic, Visuals, background_item, event_scene, resolve_place
 from .overlays import EMOJI_CREDIT, ChatMessage, build_overlays
 from .render import pick_cover, render_problems, render_video, split_sizes
@@ -423,6 +423,10 @@ def final_title(script: Script, settings: Settings | None = None, text: str | No
     return f"{t} #shorts" if len(t) + 8 <= 100 else truncate_words(t, 100)
 
 
+class WrongArticle(SkipTopic):
+    """The listed place's Wikipedia article is about somewhere else (Fort San Diego -> San Diego, California)."""
+
+
 def grounding_article(pick: Topic, lang: str = "en") -> tuple[str, str]:
     """(text, url) of the Wikipedia article a story is grounded in. A listed place names its exact article,
     which is looked up by that title, never searched for (a search once turned "Ban Rak Thai" into a political
@@ -441,6 +445,10 @@ def grounding_article(pick: Topic, lang: str = "en") -> tuple[str, str]:
                             transient=True) from e
         if not page:
             raise SkipTopic(f"Wikipedia article {pick.wiki_title!r} for this listed place not found")
+        wrong = geo.wrong_article_reason(pick.place or (pick.subject or "").split(",")[0], pick.country,
+                                         page["title"], page["lat"], page["lon"])
+        if wrong:
+            raise WrongArticle(f"wrong article: {wrong}")
         pick.wiki_title = page["title"]
         if pick.lat is None and page["lat"] is not None:
             pick.lat, pick.lon = page["lat"], page["lon"]
@@ -882,7 +890,11 @@ class Studio:
             # gates out modern attractions, and every factual claim the writer makes must come from it.
             if (self.llm is not None and not s.offline and not pick.source_text
                     and (style == "history" or place_locked_channel)):
-                text, url = grounding_article(pick, s.language.split("-")[0])
+                try:
+                    text, url = grounding_article(pick, s.language.split("-")[0])
+                except WrongArticle as e:
+                    topics.log_rejection(self.history, pick.subject, "wrong article", str(e), pick.source)
+                    raise
                 if text:
                     pick.source_text, pick.source_url = text, url
                     pick.context = (pick.context + "\n\n" + text).strip() if pick.context else text
@@ -1028,7 +1040,7 @@ class Studio:
             return Result(False, folder=state.get("folder"), status="skipped", error=str(e),
                           seconds=time.time() - t0)
         except SkipTopic as e:
-            log.warning("Skipped (visuals): %s", redact(e))
+            log.warning("Skipped (%s): %s", self._stage or "topic", redact(e))   # the stage it stopped in
             self._end_run(pick or getattr(self, "_pick", None), e)
             return Result(False, folder=state.get("folder"), status="skipped", error=str(e),
                           seconds=time.time() - t0)
