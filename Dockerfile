@@ -67,8 +67,6 @@ files = {
                                  "1f8b33ad604ef9ff5ba1ad901401b6d182f9db94e28f62a5ed930ff2f281b741"),
     "/opt/ambience/stream.wav": (up + "5/54/433589_jackthemurray_stream-river-water-up-close.wav",
                                  "be201d2fd0d110fc3ef5d8af060e5ac48439fd54e9f26ce6b69825182748a95b"),
-    "/opt/ambience/sea.ogg": (up + "6/64/Ocean_Waves_on_a_Tropical_Beach.ogg",
-                              "bae2fc0a0c1d36f43494883d9455ad151fc747a0770876b25436422ea8736e55"),
     "/opt/ambience/forest.ogg": (up + "0/0a/20090610_0_ambience.ogg",
                                  "43848c3eda5f42829f1033112c2a91ba3e5c91b79a0532fda264c9f59856d431"),
 }
